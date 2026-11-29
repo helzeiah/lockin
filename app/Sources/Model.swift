@@ -129,7 +129,7 @@ struct Config: Codable {
     var morning_gate: Bool? = true       // the full-screen "start your day" screen, once a day
     var earn_free_time: Bool? = true     // outside sessions, distractions stay covered until today counts
     var free_passes: Int? = 3            // 5-minute passes a day while earning free time (Strict only)
-    var auto_start: Bool? = true         // planned sessions start at their time after a short countdown
+    var auto_start: Bool? = true         // remind you when a planned session's time comes (it never starts by itself)
     var calendar_mode: String? = "ask"   // "ask": offer to lock in when an event starts | "off"
     var calendar_ignore: [String]? = []  // event titles never asked about
     var day_end: String? = "23:30"       // planned sessions that don't fit before this lose their time
@@ -406,9 +406,16 @@ struct ActiveBlock: Codable {
     var activeSeconds: Double? = nil    // on task, with a key press, click or scroll in the last 90 seconds
     var offlineSeconds: Double? = nil   // away from the Mac on a task that allows it (paper, iPad)
     var idleSeconds: Double? = nil      // here, but nothing happening
+    var pausedAt: Double? = nil         // paused since then: the timer, covers and drift checks stop
+    var pausedSeconds: Double? = nil    // time spent paused before, which isn't time locked in
     /// Minutes that count: active, plus away time on offline-ok tasks.
     var countedMinutes: Int { Int((((activeSeconds ?? 0) + (offlineSeconds ?? 0)) / 60).rounded()) }
     var tracked: Bool { activeSeconds != nil || offlineSeconds != nil || idleSeconds != nil }
+    var isPaused: Bool { pausedAt != nil }
+    /// Seconds locked in so far: since it started, less the time paused.
+    func lockedSeconds(at t: Double) -> Double { max(0, min(t, pausedAt ?? t) - started - (pausedSeconds ?? 0)) }
+    /// When it ends: while paused, the time it had left counts from `t`.
+    func endsAt(_ t: Double) -> Double { pausedAt.map { t + (ends - $0) } ?? ends }
 }
 
 /// The plan day as "yyyy-MM-dd". A day runs 4am to 4am, the same as Stats, so a late night belongs to the day before.

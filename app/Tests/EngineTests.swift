@@ -400,6 +400,30 @@ struct EngineTests {
             e.reloadTodos()
         }
 
+        // Pausing: the timer stops, paused time isn't locked in, and resuming carries on with what was left.
+        do {
+            e.card = nil
+            e.startSession(task: "Pausable", minutes: 30, apps: ["Pages"])
+            e.card = nil
+            // Started 70 minutes ago, worked 10, then paused for the last hour with 20 left.
+            e.block?.started -= 70 * 60; e.block?.ends -= 70 * 60
+            e.pause()
+            check(e.isPaused && e.blocked == nil, "paused")
+            e.block?.pausedAt! -= 60 * 60
+            e.now = Date()
+            check(abs(e.remaining - 20 * 60) < 5, "the timer doesn't run while paused: \(e.remaining)")
+            check(Int(e.block!.lockedSeconds(at: Date().timeIntervalSince1970) / 60) == 10, "paused time isn't locked in")
+            check(e.block!.endsAt(Date().timeIntervalSince1970) > Date().timeIntervalSince1970 + 19 * 60, "while paused it ends 20 min from now")
+            e.resume()
+            e.now = Date()
+            check(!e.isPaused && abs(e.remaining - 20 * 60) < 5, "resuming carries on with 20 min left: \(e.remaining)")
+            check(Int((e.block!.pausedSeconds ?? 0) / 60) == 60, "the hour paused is remembered")
+            e.stopBlock(completed: false, silent: true)
+            let end = readLog().last { $0["type"] as? String == "block_end" }
+            check(end?["elapsed_min"] as? Int == 10, "a session ended after a pause counts only its locked-in time: \(end?["elapsed_min"] ?? "")")
+            e.card = nil
+        }
+
         // Setting a time yourself pins it; the plan doesn't pin times it picks.
         e.addTodo(task: "Pin me", minutes: 30, start: "")
         if let t = e.todos.first(where: { $0.task == "Pin me" }) {

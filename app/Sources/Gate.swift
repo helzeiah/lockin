@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The morning screen. The first time you're at the Mac each day, your day covers every display until you start it:
-/// lock in on the first session, start the day (sessions then start on their own at their times), or hold Skip and
+/// lock in on the first session, start the day (lockin then reminds you when each session is up), or hold Skip and
 /// say why. Skips are logged and show up in the recap and Stats.
 @MainActor
 final class Gate {
@@ -198,7 +198,7 @@ struct GateView: View {
         guard e.cfg.auto_start ?? true, let next = open.first(where: { parseHHMM($0.start ?? "").map { $0 > Date() } ?? false }) else {
             return "Start my day closes this. Lock in from the menu bar whenever you're ready."
         }
-        return "Start my day closes this. \(next.task) starts by itself at \(clockLabel(next.start))."
+        return "Start my day closes this. lockin reminds you when \(next.task) is up at \(clockLabel(next.start))."
     }
 
     @ViewBuilder private var skip: some View {

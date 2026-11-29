@@ -311,6 +311,20 @@ struct TodayView: View {
     }
 }
 
+/// Pause or Resume the running session. In Locked mode pausing takes a hold, like ending early, so it isn't a
+/// one-click way past the covers.
+struct PauseButton: View {
+    @EnvironmentObject var e: Engine
+    var body: some View {
+        if e.isPaused {
+            Button("Resume") { e.resume() }.buttonStyle(PrimaryButtonStyle())
+        } else if e.block != nil && !e.isBreak {
+            if e.locked { HoldButton(label: "Hold to pause", seconds: 2) { e.pause() } }
+            else { Button("Pause") { e.pause() }.buttonStyle(SecondaryButtonStyle()) }
+        }
+    }
+}
+
 /// The running session, on top of Today.
 struct SessionBanner: View {
     @EnvironmentObject var e: Engine
@@ -321,10 +335,11 @@ struct SessionBanner: View {
                      track: Color.primary.opacity(0.1))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(e.isBreak ? "Break" : (b.task ?? "Locked in")).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                    Text("\(fmtTime(e.remaining)) left").font(Theme.number(12, .medium)).foregroundStyle(.secondary).monospacedDigit()
+                    Text((e.isPaused ? "Paused · " : "") + "\(fmtTime(e.remaining)) left").font(Theme.number(12, .medium)).foregroundStyle(.secondary).monospacedDigit()
                 }
                 Spacer()
                 if !e.isBreak { AppIconRow(apps: b.apps ?? [], size: 18, max: 5) }
+                PauseButton()
                 if e.isBreak || !e.locked {
                     Button(e.isBreak ? "End break" : "End early") { e.stopBlock(completed: false) }.buttonStyle(SecondaryButtonStyle())
                 } else {

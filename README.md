@@ -31,7 +31,7 @@
   gets covered, and in Locked mode it gets hidden. The cover takes the keyboard too, so there's no typing around it.
 - **Earn your free time.** YouTube, games and the rest stay covered until today's goal is met. Then they're yours.
 - **Accountability you can see.** Streaks, a year of history, and an honest record: sessions kept vs. ended early,
-  mornings skipped, passes taken. Planned sessions start on their own, and calendar events ask before they lock you in.
+  mornings skipped, passes taken. Planned sessions remind you when they're up (you start them), and calendar events ask before they lock you in.
 - **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, a streak fire that changes color the
   longer you keep it, and skins you unlock and equip. Only active minutes count, so idling or a mouse jiggler earns nothing.
 

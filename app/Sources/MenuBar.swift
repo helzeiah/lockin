@@ -49,6 +49,7 @@ struct MenuContent: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(e.isBreak ? "Break" : (b.task ?? "Locked in")).font(.system(size: 13.5, weight: .semibold)).lineLimit(2)
                         if e.isBreak { Text("Back soon").font(.system(size: 11.5)).foregroundStyle(.secondary) }
+                        else if e.isPaused { Text("Paused").font(.system(size: 11.5)).foregroundStyle(.secondary) }
                         else { AppIconRow(apps: b.apps ?? [], size: 14, max: 6) }
                     }
                     Spacer()
@@ -60,7 +61,8 @@ struct MenuContent: View {
                     } else {
                         Button(e.isBreak ? "End break" : "End early") { closePopover(); e.stopBlock(completed: false) }.buttonStyle(SecondaryButtonStyle())
                     }
-                    Button("+5 min") { closePopover(); e.addFive() }.buttonStyle(SecondaryButtonStyle())
+                    PauseButton()
+                    if !e.isPaused { Button("+5 min") { closePopover(); e.addFive() }.buttonStyle(SecondaryButtonStyle()) }
                     Spacer()
                 }
             }

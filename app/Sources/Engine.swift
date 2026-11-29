@@ -8,6 +8,7 @@ enum CardAction: Hashable {
     case startTodo(String), snoozeTodo(String), equipSkin(String)
     case lockInEvent(String), skipEvent(String), neverEvent(String)
     case planListTask(String), planListTaskTomorrow(String), startListTask(String)   // a to-do list task, by id
+    case pause, resume
 }
 
 /// A short message that drops out of the notch for a few seconds (check-ins). Never steals focus, never needs a click.
@@ -121,7 +122,8 @@ final class Engine: ObservableObject {
         return p
     }
     var isBreak: Bool { block?.kind == "break" }
-    var remaining: Double { (block?.ends ?? 0) - now.timeIntervalSince1970 }
+    var remaining: Double { (block?.endsAt(now.timeIntervalSince1970) ?? 0) - now.timeIntervalSince1970 }
+    var isPaused: Bool { block?.isPaused ?? false }
     var progress: Double {
         guard let b = block else { return 0 }
         return min(1, max(0, 1 - remaining / Double(b.minutes * 60)))
@@ -164,11 +166,11 @@ final class Engine: ObservableObject {
         defer { s.quit_at = nil; s.save() }
         guard let a = s.active else { return }
         let t = Date().timeIntervalSince1970
-        if a.ends > t { block = a; return }
+        if a.isPaused || a.ends > t { block = a; return }   // a paused one waits, however long lockin was quit
         s.active = nil
         guard a.kind == "focus", let q = s.quit_at else { return }
         let end = min(q, a.ends)
-        let elapsed = max(0, Int((end - a.started) / 60))
+        let elapsed = max(0, Int(a.lockedSeconds(at: end) / 60))
         var entry: [String: Any] = ["type": "block_end", "ts": logTimestamp(), "name": a.name, "task": a.task ?? "", "completed": false, "how": "quit",
                                     "planned_min": a.minutes, "elapsed_min": elapsed,
                                     "focused_min": a.tracked ? min(elapsed, a.countedMinutes) : max(0, elapsed - Int(a.offSeconds / 60)),
@@ -378,7 +380,7 @@ final class Engine: ObservableObject {
     /// When the next session can start: after the running one (and its break), else now.
     var planAnchor: Date {
         guard let b = block else { return Date() }
-        return Date(timeIntervalSince1970: b.ends + (b.kind == "focus" ? Double(cfg.breakAfter(b.minutes)) * 60 : 0))
+        return Date(timeIntervalSince1970: b.endsAt(Date().timeIntervalSince1970) + (b.kind == "focus" ? Double(cfg.breakAfter(b.minutes)) * 60 : 0))
     }
     /// The slot a to-do on today's plan was set for.
     func slot(of id: String) -> (start: Date, end: Date)? {
@@ -542,6 +544,25 @@ final class Engine: ObservableObject {
 
     func addFive() { if var b = block { b.ends += 300; b.minutes += 5; block = b; persist() } }
 
+    /// Pauses the session: the timer stops, covers come down and drift isn't checked until you resume. Paused time
+    /// doesn't count as locked in.
+    func pause() {
+        guard var b = block, b.kind == "focus", !b.isPaused else { return }
+        b.pausedAt = Date().timeIntervalSince1970
+        block = b; blocked = nil; drifting = false; driftSince = nil; lastNudge = nil; persist()
+        appendLog(["type": "paused", "task": b.task ?? "", "left_min": Int(remaining / 60)])
+        showFlash("Paused · \(fmtTime(remaining)) left", icon: "pause.fill", tint: "white")
+    }
+    /// Picks the session back up with the time it had left.
+    func resume() {
+        guard var b = block, let at = b.pausedAt else { return }
+        let away = Date().timeIntervalSince1970 - at
+        b.ends += away; b.pausedSeconds = (b.pausedSeconds ?? 0) + away; b.pausedAt = nil
+        block = b; lastEval = nil; persist()
+        appendLog(["type": "resumed", "task": b.task ?? "", "paused_min": Int(away / 60)])
+        showFlash("Back to it · \(fmtTime(remaining)) left", icon: "play.fill", tint: "green")
+    }
+
     /// Ends the session. `completed` = the timer ran out; anything else is ending early (it still counts its minutes).
     func stopBlock(completed: Bool, silent: Bool = false, how: String = "stopped") {
         guard let b = block else { return }
@@ -555,7 +576,7 @@ final class Engine: ObservableObject {
             }
             return
         }
-        let elapsed = Int((Date().timeIntervalSince1970 - b.started) / 60)
+        let elapsed = Int(b.lockedSeconds(at: Date().timeIntervalSince1970) / 60)   // paused time isn't locked in
         nextBreakMinutes = cfg.breakAfter(elapsed)   // the break scales with how long you were locked in
         // Only real work counts: active minutes, plus away time on offline-ok tasks. (Old sessions: elapsed minus off-task.)
         let focused = b.tracked ? min(elapsed, b.countedMinutes) : max(0, elapsed - Int(b.offSeconds / 60))
@@ -570,7 +591,7 @@ final class Engine: ObservableObject {
         if let id = b.todoId {
             let ran = slot(of: id).map { (start: $0.start, end: Date(timeIntervalSince1970: b.ends)) }
             if completed { setDone(id, true, shift: false) }
-            else { addSpent(id, Int(((Date().timeIntervalSince1970 - b.started) / 60).rounded())) }   // resume with what's left
+            else { addSpent(id, Int((b.lockedSeconds(at: Date().timeIntervalSince1970) / 60).rounded())) }   // resume with what's left
             // The rest of today moves to fit, after a break; what's left of a session ended early goes after the others.
             shiftPlan(from: Date().addingTimeInterval(Double(nextBreakMinutes) * 60), freed: ran, last: completed ? nil : id)
         }
@@ -712,6 +733,8 @@ final class Engine: ObservableObject {
                 updateTodo(id, start: hhmm(Date().addingTimeInterval(600)))
             }
         case .equipSkin(let id): Skin.equip(id)
+        case .pause: pause()
+        case .resume: resume()
         case .planListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .today) }
         case .planListTaskTomorrow(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .tomorrow) }
         case .startListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { startFromList(t) }
@@ -769,23 +792,29 @@ final class Engine: ObservableObject {
         guard let b = block else { return }
         if card != nil { card = nil; return }
         let stop = CardButton(label: locked && !isBreak ? "End early…" : "Stop", action: locked && !isBreak ? .confirmStop : .stop)
+        if b.isPaused {
+            show(Card(icon: "pause.fill", tint: "white", title: b.task ?? "Paused", subtitle: "Paused · \(fmtTime(remaining)) left",
+                      buttons: [stop, CardButton(label: "Resume", action: .resume, primary: true)]), close: 8)
+            return
+        }
+        let pause = isBreak ? [] : [CardButton(label: "Pause", action: .pause)]
         show(Card(icon: isBreak ? "cup.and.saucer.fill" : "lock.fill", tint: isBreak ? "orange" : (drifting ? "red" : "green"),
                   title: isBreak ? "Break" : (b.task ?? "Locked in"), subtitle: "\(fmtTime(remaining)) left" + (isBreak ? "" : " · \((b.apps ?? []).prefix(3).joined(separator: ", "))"),
-                  buttons: [stop, CardButton(label: "+5 min", action: .addFive), CardButton(label: "Keep going", action: .dismiss, primary: true)]), close: 6)
+                  buttons: [stop] + pause + [CardButton(label: "+5 min", action: .addFive), CardButton(label: "Keep going", action: .dismiss, primary: true)]), close: 6)
     }
 
     // MARK: loop
 
     private func tick() {
         now = Date()
-        if let b = block, now.timeIntervalSince1970 >= b.ends { stopBlock(completed: b.kind == "focus"); return }
+        if let b = block, !b.isPaused, now.timeIntervalSince1970 >= b.ends { stopBlock(completed: b.kind == "focus"); return }
         if let c = card, let at = c.countdown, now >= at, let action = c.onTimeout { perform(action); return }
         checkIns()
     }
 
     /// Halfway and last-minute check-ins: a line drops out of the notch for a few seconds. Silent on purpose.
     private func checkIns() {
-        guard cfg.check_ins ?? true, let b = block, b.kind == "focus", b.minutes >= 15, card == nil else { return }
+        guard cfg.check_ins ?? true, let b = block, b.kind == "focus", !b.isPaused, b.minutes >= 15, card == nil else { return }
         if progress >= 0.5, checkedIn.half != b.started {
             checkedIn.half = b.started
             let focused = b.tracked ? b.countedMinutes : max(0, Int((now.timeIntervalSince1970 - b.started - b.offSeconds) / 60))
@@ -799,7 +828,7 @@ final class Engine: ObservableObject {
 
     private func check() {
         guard !checking, !gateShown else { if gateShown { blocked = nil }; return }
-        if let b = block, b.kind == "focus", let p = preset {
+        if let b = block, b.kind == "focus", !b.isPaused, let p = preset {   // paused: no covers, no drift
             checking = true
             DispatchQueue.global(qos: .userInitiated).async {
                 let ctx = Detect.context()
@@ -1176,7 +1205,8 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// A planned session's time came: a countdown in the notch, then it starts ("In 10 min" moves it).
+    /// A planned session's time came: a reminder in the notch. It never starts by itself; you start it ("In 10 min"
+    /// moves it). Left alone, it goes away after a few minutes and the plan slides on (see catchUp).
     private func duePlanned() {
         guard cfg.auto_start ?? true, block == nil, card == nil, !gateShown, !SetupWindow.needed else { return }
         let t0 = Date()
@@ -1187,9 +1217,9 @@ final class Engine: ObservableObject {
         }) else { return }
         promptedTodos.insert(t.id + (t.start ?? ""))
         play("Purr", volume: 0.35)
-        show(Card(icon: "lock.fill", tint: "green", title: t.task, subtitle: "Starting now · \(t.left) min · \((t.apps ?? []).prefix(3).joined(separator: ", "))",
-                  buttons: [CardButton(label: "In 10 min", action: .snoozeTodo(t.id)), CardButton(label: "Start", action: .startTodo(t.id), primary: true)],
-                  countdown: t0.addingTimeInterval(15), onTimeout: .startTodo(t.id)))
+        show(Card(icon: "lock.fill", tint: "green", title: t.task, subtitle: "Up next · \(t.left) min · \((t.apps ?? []).prefix(3).joined(separator: ", "))",
+                  buttons: [CardButton(label: "In 10 min", action: .snoozeTodo(t.id)), CardButton(label: "Start", action: .startTodo(t.id), primary: true)]),
+             close: 300)
     }
 
     /// A calendar event is starting: ask (never jump in). "Never for this" is remembered by title.

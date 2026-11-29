@@ -453,7 +453,7 @@ struct SetupView: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Toggle("Show my day full screen the first time I use my Mac each day", isOn: $m.morningGate)
-                    Toggle("Start planned sessions at their time", isOn: $m.autoStart)
+                    Toggle("Remind me when a planned session's time comes", isOn: $m.autoStart)
                     Toggle("Remind me at \(m.streakReminderAt.formatted(date: .omitted, time: .shortened)) if today hasn't counted yet", isOn: $m.streakReminderOn)
                 }
                 .toggleStyle(.switch).controlSize(.small).font(.system(size: 12.5))

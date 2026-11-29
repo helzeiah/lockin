@@ -460,7 +460,7 @@ struct DayTab: View {
                 Text("To get past it: lock in, start your day, or hold Skip and say why. Skips show up in your recap and stats.")
             }
             Section("Sessions") {
-                Toggle("Start planned sessions at their time (15-second countdown)", isOn: $m.autoStart)
+                Toggle("Remind me when a planned session's time comes", isOn: $m.autoStart)
                 Picker("Breaks", selection: $m.breakRatio) {
                     ForEach(3...6, id: \.self) { r in Text("Your session ÷ \(r)").tag(r) }
                     Text("Always the same length").tag(0)

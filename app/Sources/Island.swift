@@ -189,9 +189,12 @@ struct IslandView: View {
     }
 
     private var timeText: some View {
-        Text(fmtTime(e.remaining)).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
-            .foregroundStyle(e.drifting ? tintColor("red") : .white)
-            .contentTransition(.numericText(countsDown: true))
+        HStack(spacing: 3) {
+            if e.isPaused { Image(systemName: "pause.fill").font(.system(size: 9, weight: .bold)) }
+            Text(fmtTime(e.remaining)).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
+                .contentTransition(.numericText(countsDown: true))
+        }
+        .foregroundStyle(e.drifting ? tintColor("red") : e.isPaused ? .white.opacity(0.55) : .white)
     }
 
     private var ring: some View {
