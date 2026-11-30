@@ -24,13 +24,20 @@ struct TasksView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            addField.padding(.horizontal, 24).padding(.bottom, 12)
-            if let t = asking, !questionsHidden {
-                TaskQuestionsCard(t: t, waiting: e.listTasks.filter(\.needsAnswers).count) { questionsHidden = true }
-                    .padding(.horizontal, 24).padding(.bottom, 12)
+            // Everything under the title scrolls together (as on Today), so the page never needs more height than
+            // the window has.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    addField.padding(.horizontal, 12).padding(.bottom, 12)
+                    if let t = asking, !questionsHidden {
+                        TaskQuestionsCard(t: t, waiting: e.listTasks.filter(\.needsAnswers).count) { questionsHidden = true }
+                            .padding(.horizontal, 12).padding(.bottom, 12)
+                    }
+                    if let err = e.listError { Text(err).font(.system(size: 12)).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.bottom, 6) }
+                    if e.listTasks.isEmpty { empty } else { list }
+                }
+                .padding(.horizontal, 12).padding(.bottom, 16)
             }
-            if let err = e.listError { Text(err).font(.system(size: 12)).foregroundStyle(Theme.danger).padding(.horizontal, 28).padding(.bottom, 6) }
-            if e.listTasks.isEmpty { empty } else { list }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AppBackground())
@@ -82,14 +89,12 @@ struct TasksView: View {
 
     private var empty: some View {
         VStack(spacing: 10) {
-            Spacer()
             Image(systemName: "checklist").font(.system(size: 30, weight: .light)).foregroundStyle(.secondary)
             Text("Nothing on your list").font(.system(size: 16, weight: .semibold))
             Text("Add everything you need to do, with due dates if they have them.\nWhen you plan a day, lockin suggests what to work on.")
                 .font(.system(size: 13)).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Spacer()
         }
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity).padding(.vertical, 60)
     }
 
     /// Open tasks in sections (overdue, due today, starred, coming up, anytime), then the finished ones, folded.
@@ -106,25 +111,22 @@ struct TasksView: View {
     }
 
     private var list: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(sections, id: \.0) { name, tasks in
-                    SectionLabel(text: name).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
-                    ForEach(tasks) { row($0) }
-                }
-                if !finished.isEmpty {
-                    Button { withAnimation(.easeOut(duration: 0.15)) { showDone.toggle() } } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(showDone ? 90 : 0))
-                            Text("Completed (\(finished.count))").font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 14)
-                    }
-                    .buttonStyle(.plain)
-                    if showDone { ForEach(finished.prefix(50)) { row($0) } }
-                }
+        LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(sections, id: \.0) { name, tasks in
+                SectionLabel(text: name).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
+                ForEach(tasks) { row($0) }
             }
-            .padding(.horizontal, 12).padding(.bottom, 16)
+            if !finished.isEmpty {
+                Button { withAnimation(.easeOut(duration: 0.15)) { showDone.toggle() } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).rotationEffect(.degrees(showDone ? 90 : 0))
+                        Text("Completed (\(finished.count))").font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(.secondary).padding(.horizontal, 12).padding(.top, 14)
+                }
+                .buttonStyle(.plain)
+                if showDone { ForEach(finished.prefix(50)) { row($0) } }
+            }
         }
     }
 

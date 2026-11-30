@@ -9,6 +9,7 @@ enum CardAction: Hashable {
     case lockInEvent(String), skipEvent(String), neverEvent(String)
     case planListTask(String), planListTaskTomorrow(String), startListTask(String)   // a to-do list task, by id
     case pause, resume
+    case moreTime(Int), finishSession   // "Time's up": keep going N more minutes, or call it done
 }
 
 /// A short message that drops out of the notch for a few seconds (check-ins). Never steals focus, never needs a click.
@@ -97,6 +98,7 @@ final class Engine: ObservableObject {
     private var lastIdleNudge = Date().addingTimeInterval(-30 * 60)
     private var lastBlockEnd = Date.distantPast
     private(set) var nextBreakMinutes = 5      // what the last session earned (Config.breakAfter)
+    private var timeUp: (ends: Double, card: UUID)?   // the "Time's up" card asked for the running session
     @Published private(set) var coverShownAt = Date.distantPast
     private var lastCoverSound = Date.distantPast
     private var closeTask: DispatchWorkItem?
@@ -735,6 +737,8 @@ final class Engine: ObservableObject {
         case .equipSkin(let id): Skin.equip(id)
         case .pause: pause()
         case .resume: resume()
+        case .moreTime(let m): moreTime(m)
+        case .finishSession: timeUp = nil; stopBlock(completed: true)
         case .planListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .today) }
         case .planListTaskTomorrow(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .tomorrow) }
         case .startListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { startFromList(t) }
@@ -797,7 +801,7 @@ final class Engine: ObservableObject {
                       buttons: [stop, CardButton(label: "Resume", action: .resume, primary: true)]), close: 8)
             return
         }
-        let pause = isBreak ? [] : [CardButton(label: "Pause", action: .pause)]
+        let pause = isBreak || locked ? [] : [CardButton(label: "Pause", action: .pause)]   // Locked: the hold in the menu bar or on Today
         show(Card(icon: isBreak ? "cup.and.saucer.fill" : "lock.fill", tint: isBreak ? "orange" : (drifting ? "red" : "green"),
                   title: isBreak ? "Break" : (b.task ?? "Locked in"), subtitle: "\(fmtTime(remaining)) left" + (isBreak ? "" : " · \((b.apps ?? []).prefix(3).joined(separator: ", "))"),
                   buttons: [stop] + pause + [CardButton(label: "+5 min", action: .addFive), CardButton(label: "Keep going", action: .dismiss, primary: true)]), close: 6)
@@ -807,9 +811,38 @@ final class Engine: ObservableObject {
 
     private func tick() {
         now = Date()
-        if let b = block, !b.isPaused, now.timeIntervalSince1970 >= b.ends { stopBlock(completed: b.kind == "focus"); return }
         if let c = card, let at = c.countdown, now >= at, let action = c.onTimeout { perform(action); return }
+        if let b = block, !b.isPaused, now.timeIntervalSince1970 >= b.ends {
+            guard b.kind == "focus" else { stopBlock(completed: false); return }
+            // Time's up: ask whether it's finished before ending it. The card's gone without an answer (another card
+            // took its place): it's done.
+            if timeUp?.ends != b.ends { askTimeUp(b) }
+            else if card?.id != timeUp?.card { stopBlock(completed: true) }
+            return
+        }
         checkIns()
+    }
+
+    /// "Time's up. Not finished?": add 5, 10 or 30 minutes to the same session, or call it done. Unanswered for a
+    /// minute, it's done.
+    private func askTimeUp(_ b: ActiveBlock) {
+        play("Glass", volume: 0.4)
+        let c = Card(icon: "hourglass", tint: "green", title: b.task ?? "Time's up", subtitle: "Time's up. Not finished? Add a few minutes",
+                     buttons: [CardButton(label: "+5", action: .moreTime(5)), CardButton(label: "+10", action: .moreTime(10)),
+                               CardButton(label: "+30 min", action: .moreTime(30)), CardButton(label: "Done", action: .finishSession, primary: true)],
+                     countdown: Date().addingTimeInterval(60), onTimeout: .finishSession)
+        timeUp = (b.ends, c.id)
+        card = nil; show(c)
+    }
+
+    /// More time on the running session, counted from now; it asks again when that runs out.
+    func moreTime(_ minutes: Int) {
+        guard var b = block else { return }
+        let t = Date().timeIntervalSince1970
+        b.ends = max(b.ends, t) + Double(minutes * 60); b.minutes += minutes
+        block = b; timeUp = nil; persist()
+        appendLog(["type": "more_time", "task": b.task ?? "", "minutes": minutes])
+        showFlash("+\(minutes) min · \(fmtTime(remaining)) left", icon: "plus.circle.fill")
     }
 
     /// Halfway and last-minute check-ins: a line drops out of the notch for a few seconds. Silent on purpose.

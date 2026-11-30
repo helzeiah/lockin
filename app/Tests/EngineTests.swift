@@ -424,11 +424,27 @@ struct EngineTests {
             e.card = nil
         }
 
-        // Setting a time yourself pins it; the plan doesn't pin times it picks.
-        e.addTodo(task: "Pin me", minutes: 30, start: "")
-        if let t = e.todos.first(where: { $0.task == "Pin me" }) {
+        // Time's up: "Not finished?" adds minutes to the same session from now; "Done" ends it as finished.
+        do {
+            e.card = nil
+            e.startSession(task: "Almost there", minutes: 25, apps: ["Pages"])
+            e.card = nil
+            e.block?.started -= 25 * 60; e.block?.ends = Date().timeIntervalSince1970 - 20   // ran out 20 seconds ago
+            e.perform(.moreTime(10))
+            e.now = Date()
+            check(e.block?.task == "Almost there" && abs(e.remaining - 600) < 5 && e.block?.minutes == 35, "+10 keeps the same session going for 10 more minutes: \(e.remaining)")
+            e.perform(.finishSession)
+            let end = readLog().last { $0["type"] as? String == "block_end" }
+            check(e.block == nil && end?["completed"] as? Bool == true && end?["task"] as? String == "Almost there", "Done ends it as finished")
+            e.card = nil
+        }
+
+        // Setting a time yourself pins it; the plan doesn't pin times it picks. (Tomorrow's plan, so the time of day the
+        // tests run at can't make it a time that already went by.)
+        e.addTodo(task: "Pin me", minutes: 30, start: "", day: .tomorrow)
+        if let t = e.tomorrow.first(where: { $0.task == "Pin me" }) {
             e.updateTodo(t.id, start: "23:00")
-            check(TodoDoc.load().items.first { $0.id == t.id }?.pinned == true, "a time you set is pinned")
+            check(TodoDoc.load().tomorrow?.first { $0.id == t.id }?.pinned == true, "a time you set is pinned")
             e.deleteTodo(t.id)
         } else { check(false, "added a to-do") }
 

@@ -216,8 +216,8 @@ struct IslandView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle().fill(e.isBreak ? tintColor("orange") : colorFor(block: b.name)).frame(width: 7, height: 7)
-                    Text(e.isBreak ? "Break" : (b.task ?? b.name)).font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.92)).lineLimit(1)
+                    Text(e.isBreak ? "Break" : (b.task ?? b.name)).font(.system(size: 12.5, weight: .medium))   // long names wrap to a second line
+                        .foregroundStyle(.white.opacity(0.92)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
                     iconButton("plus", help: "Add 5 minutes") { e.addFive() }
                     iconButton("stop.fill", help: e.locked && !e.isBreak ? "End early" : "Stop") {
