@@ -37,7 +37,7 @@ struct EngineTests {
         let doc = try? JSONDecoder().decode(TodoDoc.self, from: Data(partial.utf8))
         check(doc?.items.first?.block == "" && doc?.items.first?.start == "", "decodes a to-do with missing fields")
 
-        // Rollover: yesterday's leftovers go to the backlog, tomorrow's plan becomes today's, repeats get added.
+        // Rollover: yesterday's leftovers go to the to-do list, tomorrow's plan becomes today's, repeats get added.
         let yesterday = ymd(cal.date(byAdding: .day, value: -1, to: todayD)!)
         try! json(["date": yesterday,
                    "items": [["id": "u", "task": "Unfinished", "minutes": 30], ["id": "d", "task": "Done", "minutes": 30, "done": true],
@@ -46,14 +46,14 @@ struct EngineTests {
         var d = TodoDoc.load()
         check(d.date == today(), "rollover sets today's date")
         check(d.items.map(\.task).sorted() == ["Morning review", "Planned last night"], "tomorrow + repeat become today: \(d.items.map(\.task))")
-        check(d.backlog?.map(\.task) == ["Unfinished"], "unfinished goes to the backlog, repeats and done items don't")
+        check(TaskListDoc.load().tasks.map(\.title) == ["Unfinished"] && (d.backlog ?? []).isEmpty, "unfinished goes to the to-do list, repeats and done items don't: \(TaskListDoc.load().tasks.map(\.title))")
         check(d.tomorrow?.isEmpty ?? true, "tomorrow is emptied")
 
-        // Away for a few days: that old "tomorrow" lands in the backlog instead of today.
+        // Away for a few days: that old "tomorrow" lands on the to-do list instead of today.
         let longAgo = ymd(cal.date(byAdding: .day, value: -4, to: todayD)!)
         try! json(["date": longAgo, "items": [], "tomorrow": [["id": "t", "task": "Stale plan", "minutes": 45, "start": "10:00"]]]).write(to: Paths.todos)
         d = TodoDoc.load()
-        check(!d.items.contains { $0.task == "Stale plan" } && d.backlog?.contains { $0.task == "Stale plan" } == true, "a stale tomorrow goes to the backlog")
+        check(!d.items.contains { $0.task == "Stale plan" } && TaskListDoc.load().tasks.contains { $0.title == "Stale plan" }, "a stale tomorrow goes to the to-do list")
 
         // An unreadable plan file is kept, not overwritten silently.
         try! Data("{not json".utf8).write(to: Paths.todos)
@@ -145,13 +145,13 @@ struct EngineTests {
         let lines = [real, idle, forged].map { String(data: try! JSONSerialization.data(withJSONObject: $0), encoding: .utf8)! }
         try! (lines.joined(separator: "\n") + "\n").write(to: Paths.log, atomically: true, encoding: .utf8)
         let r = Rewards.load(goal: 25)
-        check(r.xp == 50 + 10 + 25 + 2, "XP: 50 active + finish bonus + day bonus + 2 (no bonus for an idle session, forged line ignored): \(r.xp)")
+        check(r.xp == 50 + 10 + 25, "XP: 50 active + finish bonus + day bonus (nothing for an idle session, forged line ignored): \(r.xp)")
         check(r.badges.first { $0.id == "first" }?.earned != nil, "first lock-in badge from the real session")
         check(Stats.load().todayMinutes == 52, "stats ignore the edited line: \(Stats.load().todayMinutes)")
         check(Integrity.valid(real) && !Integrity.valid(forged), "signature catches an edit")
-        check(Rewards.levelStart(2) == 100 && Rewards.levelStart(3) == 300, "level curve")
-        var big = Rewards(); big.xp = 1000
-        check(big.level == 5 && big.title == "Locked In", "level 5 at 1000 XP")
+        check(Rewards.levelStart(2) == 80 && Rewards.levelStart(3) == 240, "level curve")
+        var big = Rewards(); big.xp = 800
+        check(big.level == 5 && big.title == "Locked In", "level 5 at 800 XP")
 
         // Skins: only what your level unlocked can be equipped.
         Skin.noteLevel(1)
@@ -161,14 +161,14 @@ struct EngineTests {
         check(Skin.current.id == "vault", "an unlocked skin applies once equipped")
         UserDefaults.standard.removeObject(forKey: "skin"); UserDefaults.standard.removeObject(forKey: "rewardLevel")
 
-        // After a session its card shows what it earned (87 XP so far, today already counts); crossing 100 makes it
+        // After a session its card shows what it earned (85 XP so far, today already counts); crossing 240 makes it
         // the level-up card.
-        e.startSession(task: "Essay draft", minutes: 30, apps: ["Pages"])
-        e.block?.started -= 30 * 60; e.block?.activeSeconds = 30 * 60
+        e.startSession(task: "Essay draft", minutes: 160, apps: ["Pages"])
+        e.block?.started -= 160 * 60; e.block?.activeSeconds = 160 * 60
         e.stopBlock(completed: true)
         let gain = e.card?.xp
-        check(gain?.from == 87 && gain?.to == 127 && gain?.parts == ["30 min on task", "+10 finished"], "card XP: \(String(describing: gain))")
-        check(gain?.levelUp == true && e.card?.icon == "emblem:2", "crossing a level shows the level-up card")
+        check(gain?.from == 85 && gain?.to == 255 && gain?.parts == ["160 min on task", "+10 finished"], "card XP: \(String(describing: gain))")
+        check(gain?.levelUp == true && e.card?.icon == "emblem:3", "crossing a level shows the level-up card")
         e.card = nil
         UserDefaults.standard.removeObject(forKey: "rewardLevel")
 
@@ -290,11 +290,13 @@ struct EngineTests {
             e.setListDone("b", false)
             check(e.todos.first { $0.id == "pb" }?.isDone == false && e.listTasks.first { $0.id == "b" }?.isDone == false, "and back")
 
-            // A list task left unfinished stays on the list instead of going to the backlog.
+            // A list task left unfinished stays on the list (once); a plain leftover joins it.
             try! json(["date": day(-1), "items": [["id": "pb", "task": "b", "minutes": 30, "task_id": "b"],
                                                   ["id": "x", "task": "Plain", "minutes": 30]]]).write(to: Paths.todos)
             let rolled = TodoDoc.load()
-            check(rolled.backlog?.map(\.task) == ["Plain"], "list tasks don't land in the backlog: \(rolled.backlog?.map(\.task) ?? [])")
+            let titles = TaskListDoc.load().tasks.map(\.title)
+            check((rolled.backlog ?? []).isEmpty && titles.filter { $0 == "Plain" }.count == 1 && titles.filter { $0 == "b" }.count <= 1,
+                  "a leftover joins the list once; a list task isn't duplicated: \(titles)")
             try? FileManager.default.removeItem(at: Paths.tasks)
             try! json(["date": today(), "items": []]).write(to: Paths.todos)
             e.reloadTodos()
@@ -382,11 +384,19 @@ struct EngineTests {
             TaskListDoc(tasks: [ListTask(id: "L9", title: "Problem set", minutes: 30, first_step: "print it", effort: 3)]).save()
             e.reloadTodos()
             e.arrangeDay(.tomorrow)
-            check(e.tomorrow.map(\.task) == ["Light reading (1/2)", "Light reading (2/2)"], "arrangeDay cuts to the level: \(e.tomorrow.map(\.task))")
+            check(e.tomorrow.map(\.task) == ["Light reading"] && e.tomorrow[0].minutes == 20, "a short session stays as it is on a low day: \(e.tomorrow.map(\.task))")
+            // Low energy shortens long sessions (and remembers them); normal gives the time back.
+            e.addTodo(task: "Long essay", minutes: 60, start: "", day: .tomorrow)
+            e.arrangeDay(.tomorrow)
+            check(e.tomorrow.first { $0.task == "Long essay" }.map { $0.minutes == 25 && $0.full == 60 } == true, "low: 25 min max: \(e.tomorrow.map { "\($0.task) \($0.minutes)" })")
+            check(e.tomorrow.first?.task == "Light reading", "low: easiest first")
+            e.setLevel(.medium, day: .tomorrow)
+            check(e.tomorrow.first { $0.task == "Long essay" }?.minutes == 60, "normal gives the time back")
+            e.deleteTodo(e.tomorrow.first { $0.task == "Long essay" }!.id)
             // Choosing a level saves it straight away and re-cuts the day.
             e.setLevel(.large, day: .tomorrow)
             check(TodoDoc.load().tomorrow_level == .large && e.tomorrowLevel == .large, "the level is saved the moment it's picked")
-            check(e.tomorrow.map(\.task) == ["Light reading"], "a new level joins the pieces back up: \(e.tomorrow.map(\.task))")
+            check(e.tomorrow.map(\.task) == ["Light reading"], "high leaves short sessions whole: \(e.tomorrow.map(\.task))")
 
             // The smallest step without the AI: the task's first step.
             let sem = DispatchSemaphore(value: 0)
@@ -447,6 +457,197 @@ struct EngineTests {
             check(TodoDoc.load().tomorrow?.first { $0.id == t.id }?.pinned == true, "a time you set is pinned")
             e.deleteTodo(t.id)
         } else { check(false, "added a to-do") }
+
+        // Cutting keeps a task's length and never makes 1-minute sessions (review fixes).
+        do {
+            check(Commitment.small.pieces(51).allSatisfy { $0 >= 5 } && Commitment.small.pieces(51).reduce(0, +) == 51, "no slivers: \(Commitment.small.pieces(51))")
+            let steps = Array(repeating: ListTask.Step(task: "s", minutes: 7), count: 8)
+            let g = Commitment.small.group(steps, total: 100)
+            check(abs(g.reduce(0) { $0 + $1.minutes } - 100) <= 5, "grouped pieces keep the total: \(g.map(\.minutes))")
+            let g2 = Commitment.medium.group(Array(repeating: ListTask.Step(task: "s", minutes: 7), count: 13), total: 160)
+            check(abs(g2.reduce(0) { $0 + $1.minutes } - 160) <= 5, "medium keeps the total: \(g2.map(\.minutes))")
+            // A finish time after midnight is that night, not this morning.
+            e.setShape(DayShape(breaks: [], finish: "00:30"), day: .tomorrow)
+            let b = e.bounds(.tomorrow)
+            check(b.end > b.now && cal.component(.hour, from: b.end) == 0, "finish after midnight: \(b.end) vs \(b.now)")
+            e.setShape(DayShape(), day: .tomorrow)
+        }
+
+        // The week: due times, test days, spreading deadline work, rollover through later days, habits.
+        do {
+            let now = Date()
+            let p = TaskList.parseLine("history reading due wed 9am 1h", now: now)
+            check(p?.title == "history reading" && p?.due_at == "09:00" && p?.minutes == 60, "due time parsed: \(String(describing: p))")
+            if let p, let due = p.dueDate, let last = p.lastWorkDay {
+                check(cal.dateComponents([.day], from: last, to: due).day == 1, "a morning deadline's work ends the day before")
+            }
+            let ex = TaskList.parseLine("stats test due fri 4h", now: now)
+            check(ex?.isExam == true && ex?.lastWorkDay.map { cal.dateComponents([.day], from: $0, to: ex!.dueDate!).day } == 1, "a test's work ends the day before")
+            check(TaskList.parseLine("essay due fri", now: now).map { $0.lastWorkDay == $0.dueDate } == true, "an evening deadline can be worked on that day")
+
+            func task(_ id: String, _ title: String, due offset: Int, _ minutes: Int, at: String? = nil) -> ListTask {
+                var t = ListTask(id: id, title: title, created: today())
+                t.due = ymd(cal.date(byAdding: .day, value: offset, to: todayD)!); t.minutes = minutes; t.due_at = at
+                return t
+            }
+            let tasks = [task("p", "reading", due: 2, 60, at: "09:00"), task("s", "stats test", due: 3, 240), task("l", "linear algebra exam", due: 7, 360)]
+            let cap = Array(repeating: 240, count: 7)
+            let r = WeekPlanner.plan(tasks, capacity: cap, now: now)
+            func total(_ id: String) -> Int { r.placements.filter { $0.taskId == id }.reduce(0) { $0 + $1.minutes } }
+            func days(_ id: String) -> [Int] { r.placements.filter { $0.taskId == id }.map(\.day).sorted() }
+            check(days("p") == [0] && total("p") == 60, "a small task stays whole on the first day: \(days("p"))")
+            check(total("s") == 240 && days("s").allSatisfy { $0 <= 2 }, "test work only before the test: \(days("s"))")
+            check(total("l") == 360 && days("l").allSatisfy { $0 <= 6 }, "exam work before the exam: \(days("l"))")
+            let perDay = (0..<7).map { d in r.placements.filter { $0.day == d }.reduce(0) { $0 + $1.minutes } }
+            check(perDay.allSatisfy { $0 <= 240 }, "no day over its cap: \(perDay)")
+            check(r.placements.filter { $0.minutes < 25 }.isEmpty, "no slivers: \(r.placements)")
+            let early = r.placements.filter { $0.taskId == "l" && $0.day <= 2 }.reduce(0) { $0 + $1.minutes }
+            check(early < total("l") / 2, "the exam's work goes on the lighter days after the test: \(perDay)")
+            check(r.short.isEmpty, "everything fits")
+            let tight = WeekPlanner.plan([task("s", "stats test", due: 1, 240)], capacity: [90, 240, 240, 240, 240, 240, 240], now: now)
+            check(tight.short["s"] == 150, "what doesn't fit is reported: \(tight.short)")
+
+            // Rollover walks through later days: the day after tomorrow becomes tomorrow.
+            let y = ymd(cal.date(byAdding: .day, value: -1, to: todayD)!)
+            let t1 = ymd(cal.date(byAdding: .day, value: 1, to: todayD)!), t3 = ymd(cal.date(byAdding: .day, value: 3, to: todayD)!)
+            try! json(["date": y, "items": [], "tomorrow": [["id": "a", "task": "From yesterday's tomorrow", "minutes": 30]],
+                       "later": [t1: [["id": "b", "task": "Now tomorrow", "minutes": 30]], t3: [["id": "c", "task": "Still later", "minutes": 30]]]]).write(to: Paths.todos)
+            var w = TodoDoc.load()
+            check(w.items.contains { $0.task == "From yesterday's tomorrow" } && w.tomorrow?.map(\.task) == ["Now tomorrow"], "later day becomes tomorrow")
+            check(w.later?[t3]?.first?.task == "Still later" && w.later?[t1] == nil, "the rest stay later")
+            w.edit(PlanDay(4)) { $0.append(Todo(id: "z", task: "Day four", minutes: 20)) }
+            check(w.list(PlanDay(4)).first?.task == "Day four" && w.day(of: "z") == PlanDay(4), "edits a later day")
+            w.save()
+
+            // Plan my week, end to end: the planner's sessions land on the days, and planning again replaces them.
+            e.reloadTodos()
+            try! JSONEncoder().encode(TaskListDoc(tasks: [task("s2", "chem quiz", due: 3, 150)])).write(to: Paths.tasks)
+            e.listTasks = TaskListDoc.load().tasks
+            e.planWeek(quiet: true)
+            while e.weekPlanning { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            let placed = TodoDoc.load().week.filter { $0.todo.task_id == "s2" }
+            check(placed.reduce(0) { $0 + $1.todo.minutes } >= 150 && placed.allSatisfy { $0.todo.isAuto && $0.day.offset <= 2 }, "planned before the quiz: \(placed.map { ($0.day.offset, $0.todo.minutes) })")
+            check(placed.first?.todo.why?.hasPrefix("Exam") == true, "says why: \(placed.first?.todo.why ?? "")")
+            e.planWeek(quiet: true)
+            while e.weekPlanning { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            check(TodoDoc.load().week.filter { $0.todo.task_id == "s2" }.count == placed.count, "planning again replaces, doesn't pile up")
+
+            // Habits: a daily habit from the plan box, checked off, with a streak; it stays off the timeline.
+            e.applyTyped("typing practice 15 daily", day: .today)
+            let h = e.todos.first { $0.task == "typing practice" }
+            check(h?.isHabit == true && h?.minutes == 15 && e.routines.contains { $0.isHabit && $0.days.count == 7 }, "habit created: \(e.todos.map(\.task))")
+            if let h {
+                e.setDone(h.id, true)
+                check(e.habitsToday.first?.streak == 1, "habit streak: \(e.habitsToday.map(\.streak))")
+                let r = e.routines.first { $0.isHabit }!
+                let yk = ymd(cal.date(byAdding: .day, value: -1, to: todayD)!), yy = ymd(cal.date(byAdding: .day, value: -2, to: todayD)!)
+                check(Habits.streak(r, done: [yk, yy]) == 2, "an unfinished today doesn't break it")
+                check(Habits.streak(r, done: [today(), yy]) == 1, "a missed day does")
+                e.deleteHabit(r.id)
+            }
+
+        }
+
+        // Accountability: free time waits for the whole plan; a missed reminder is on the record; quitting asks first.
+        do {
+            e.card = nil
+            try! json(["date": today(), "items": [["id": "m1", "task": "Stats review", "minutes": 30, "start": "23:50"]]]).write(to: Paths.todos)
+            e.reloadTodos()
+            e.todayMinutes = 999
+            check(!e.freeTimeEarned && e.earnLeft.contains("Stats review"), "goal met but the plan isn't done: still earning (\(e.earnLeft))")
+            e.noteMissed(e.todos[0], how: "ignored")
+            check(e.todos[0].missed == 1 && Stats.load().missedCount(Stats.today) == 1, "a missed session is logged and marked")
+            e.setDone("m1", true)
+            check(e.freeTimeEarned, "plan done and goal met: free time")
+            e.startSession(task: "Quit test", minutes: 25, apps: ["Pages"])
+            e.card = nil
+            e.askToQuit()
+            check(e.card?.buttons.contains { $0.action == .quitAnyway } == true, "quitting mid-session asks first")
+            e.card = nil
+            e.stopBlock(completed: false, silent: true)
+            e.todayMinutes = 0
+        }
+
+        // Apple Intelligence planner: edits applied by lockin (the model itself isn't run in tests).
+        do {
+            let plan = [Todo(id: "a", task: "Morning review", minutes: 20, start: "08:00", done: true), Todo(id: "b", task: "Stats practice problems", minutes: 60, start: "14:00"),
+                        Todo(id: "c", task: "History reading", minutes: 75, start: "15:15"), Todo(id: "d", task: "LeetCode binary search", minutes: 45, start: "16:45")]
+            check(PlanOps.direct("push leetcode to tomorrow", items: plan) == [PlanOp(action: "tomorrow", item: "LeetCode binary search")], "direct: tomorrow")
+            check(PlanOps.direct("did stats and reading, add review notes 30", items: plan)?.map(\.action) == ["done", "done", "add"], "direct: several edits in one line")
+            check(PlanOps.direct("do reading before stats", items: plan) == nil, "relations go to the model")
+            let swapped = PlanOps.apply([PlanOp(action: "after", item: "Stats practice problems", other: "History reading")], to: plan, list: [], text: "reading before stats")
+            check(swapped.items.map(\.id) == ["a", "c", "b", "d"], "the item named first moves: \(swapped.items.map(\.id))")
+            let fixed = PlanOps.repair([PlanOp(action: "move", item: "LeetCode binary search", time: "16:45")], text: "push leetcode to tomorrow", items: plan)
+            check(fixed.first?.action == "tomorrow", "their words fix the model's slip")
+            check(PlanOps.apply([PlanOp(action: "add", item: "anything")], to: plan, list: [], text: "what should I do next?").items == plan, "questions change nothing")
+            var lt = ListTask(id: "L", title: "Linear algebra exam review"); lt.minutes = 120
+            let fromList = PlanOps.apply([PlanOp(action: "add", item: "lin alg exam review"), PlanOp(action: "add", item: "review notes")], to: plan, list: [lt], text: "")
+            check(fromList.fromList.map(\.id) == ["L"] && fromList.items.contains { $0.task == "review notes" }, "list tasks come from the list; new ones stay new")
+            let late = Calendar.current.date(bySettingHour: 18, minute: 0, second: 0, of: Date())!
+            check(PlanOps.time("8", now: late) == "20:00" && PlanOps.time("08:00", now: late) == "20:00" && PlanOps.time("21:15", now: late) == "21:15", "evening times")
+
+            // End to end through the engine, on tomorrow (so the time of day can't matter): a direct edit, applied and re-timed.
+            e.cfg.ai = AISettings(provider: "apple")
+            try! json(["date": today(), "items": [], "tomorrow": [["id": "t1", "task": "Essay draft", "minutes": 60, "start": "10:00"],
+                                                                  ["id": "t2", "task": "Problem set", "minutes": 45, "start": "11:05"]]]).write(to: Paths.todos)
+            e.reloadTodos()
+            e.sendToPlanner("make essay 30 min", day: .tomorrow)
+            while e.planning { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+            check(e.tomorrow.first { $0.id == "t1" }?.minutes == 30, "resized: \(e.tomorrow.map { "\($0.task) \($0.minutes) \($0.start ?? "")" })")
+            check(e.tomorrow.first { $0.id == "t2" }.map { ($0.start ?? "") < "11:05" } == true, "and the next one moved up")
+            e.cfg.ai = nil
+        }
+
+        // Picking apps: what similar tasks really used beats what they allowed; new kinds of work get sensible apps.
+        do {
+            let past = [TaskMatch.Past(task: "stats homework", apps: ["Safari", "Notes", "Xcode", "Discord"], used: ["Notes": 40, "Safari": 12, "Discord": 30, "Xcode": 1])]
+            let picked = TaskMatch.learned(for: "stats homework 3", history: past, never: ["Discord"])
+            check(picked == ["Notes", "Safari"], "apps you really used, never a distraction: \(picked ?? [])")
+            var cfg = Config.empty; cfg.lockin_apps = ["Safari", "Xcode"]
+            let essay = TaskMatch.apps(for: "history essay intro", cfg: cfg, history: [], installed: ["Pages", "Notes", "Safari"])
+            check(essay.apps == ["Pages", "Notes", "Safari"], "an essay gets writing apps plus your browser: \(essay.apps)")
+            check(TaskMatch.apps(for: "groceries", cfg: cfg, history: [], installed: ["Pages"]).apps == ["Safari", "Xcode"], "unknown kinds get your lock-in apps")
+        }
+
+        // Review fixes: breaks end, ticks count as work, a shortened session doesn't finish its task, edits stick.
+        do {
+            e.card = nil
+            e.startSession(task: "Break test", minutes: 30, apps: ["Pages"]); e.card = nil
+            e.takeBreak()
+            check(e.isPaused && e.block?.breakEnds != nil && AppState.load().active?.breakEnds != nil, "a break is saved with the session")
+            e.block?.breakEnds = Date().timeIntervalSince1970 - 700   // the break ended over 10 minutes ago
+            e.breakOver()   // what the once-a-second tick does
+            check(!e.isPaused && e.block?.breakEnds == nil, "an ignored break ends by itself")
+            e.stopBlock(completed: false, silent: true); e.card = nil
+
+            try! JSONEncoder().encode(TaskListDoc(tasks: [ListTask(id: "W", title: "Big essay", minutes: 120)])).write(to: Paths.tasks)
+            e.listTasks = TaskListDoc.load().tasks
+            var low = Todo(id: "w1", task: "Big essay", minutes: 25, start: "", task_id: "W"); low.full = 120
+            var piece = Todo(id: "w2", task: "Big essay", minutes: 40, start: "", task_id: "W"); piece.auto = true
+            try! json(["date": today(), "items": [try! JSONSerialization.jsonObject(with: JSONEncoder().encode(low)),
+                                                  try! JSONSerialization.jsonObject(with: JSONEncoder().encode(piece))]]).write(to: Paths.todos)
+            e.reloadTodos()
+            e.setDone("w1", true)
+            check(e.listTasks.first { $0.id == "W" }.map { !$0.isDone && $0.worked == 25 } == true, "a low-energy piece counts 25 min and doesn't finish the task: \(String(describing: e.listTasks.first))")
+            e.updateTodo("w2", minutes: 50)
+            check(e.todos.first { $0.id == "w2" }?.isAuto == false, "editing a planner session makes it yours")
+            try? FileManager.default.removeItem(at: Paths.tasks); e.listTasks = []
+            try! json(["date": today(), "items": []]).write(to: Paths.todos); e.reloadTodos()
+        }
+
+        // On paper: away time counts; words and past sessions turn it on.
+        do {
+            check(TaskMatch.offline(for: "history reading on paper", history: []), "\"on paper\" means off the Mac")
+            check(TaskMatch.offline(for: "history reading", history: [TaskMatch.Past(task: "history reading ch 3", apps: [], offline: true)]), "a similar paper session is remembered")
+            check(!TaskMatch.offline(for: "leetcode mediums", history: []), "screen work isn't")
+            e.card = nil
+            e.startSession(task: "Problem set", minutes: 30, apps: ["Notes"]); e.card = nil
+            check(e.preset?.offline_ok != true, "off by default")
+            e.perform(.workingOffline)
+            check(e.preset?.offline_ok == true && AppState.load().active?.offline == true, "I'm on paper: away counts, saved with the session")
+            e.stopBlock(completed: false, silent: true); e.card = nil
+            check(readLog().last { $0["type"] as? String == "block_end" }?["offline"] as? Bool == true, "logged for next time")
+        }
 
         if failures == 0 { print("Engine: all tests passed") } else { print("Engine: \(failures) failed"); exit(1) }
     }

@@ -3,16 +3,15 @@ import SwiftUI
 
 /// Every section of the main window. Today and Stats are daily; Setup is how lockin behaves.
 enum PlannerTab: String, CaseIterable, Identifiable {
-    case plan, tasks, stats, apps, blocking, day, ai
+    case plan, tasks, stats, blocking, day, ai
     var id: String { rawValue }
     var title: String {
         switch self {
         case .plan: return "Today"
         case .tasks: return "To-do"
         case .stats: return "Stats"
-        case .apps: return "Lock-in apps"
         case .blocking: return "Blocking"
-        case .day: return "Your day"
+        case .day: return "Goals & schedule"
         case .ai: return "AI planner"
         }
     }
@@ -21,24 +20,22 @@ enum PlannerTab: String, CaseIterable, Identifiable {
         case .plan: return "sun.max"
         case .tasks: return "checklist"
         case .stats: return "chart.bar"
-        case .apps: return "square.grid.2x2"
         case .blocking: return "lock"
-        case .day: return "calendar"
+        case .day: return "target"
         case .ai: return "sparkles"
         }
     }
     /// One line under the title of a setup page: what it's for.
     var blurb: String {
         switch self {
-        case .apps: return "The few apps you work in. A session allows only these; everything else gets covered."
-        case .blocking: return "What counts as a distraction, and how hard lockin holds the line."
-        case .day: return "The morning screen, your goal, sessions that start on time, and your calendar."
+        case .blocking: return "The apps you work in, what counts as a distraction, and how hard lockin holds the line."
+        case .day: return "Your daily goal and streak, the morning screen, reminders, your week and your calendar."
         case .ai: return "Optional. Turns a messy brain dump into a timed plan and edits it as your day changes."
         default: return ""
         }
     }
     static let daily: [PlannerTab] = [.plan, .tasks, .stats]
-    static let setup: [PlannerTab] = [.apps, .blocking, .day, .ai]
+    static let setup: [PlannerTab] = [.blocking, .day, .ai]
 }
 
 /// The one lockin window: a sidebar with Today and Stats on top, setup below.
@@ -47,15 +44,19 @@ struct MainView: View {
     @StateObject private var settings = SettingsModel()
 
     var body: some View {
-        NavigationSplitView(columnVisibility: .constant(.all)) {
-            sidebar.navigationSplitViewColumnWidth(min: 176, ideal: 186, max: 214)
-        } detail: {
-            detail
+        ZStack {   // keyed to the skin: equipping one cross-fades the whole window into it
+            NavigationSplitView(columnVisibility: .constant(.all)) {
+                sidebar.navigationSplitViewColumnWidth(min: 176, ideal: 186, max: 214)
+            } detail: {
+                detail
+            }
+            .navigationSplitViewStyle(.balanced)
+            .toolbar(removing: .sidebarToggle)
+            .tint(Theme.accent)
+            .id(e.skinId)
+            .transition(.opacity)
         }
-        .navigationSplitViewStyle(.balanced)
-        .toolbar(removing: .sidebarToggle)
         .frame(minWidth: 720, minHeight: 520)
-        .tint(Theme.accent)
     }
 
     private var sidebar: some View {
@@ -110,7 +111,6 @@ struct MainView: View {
                 }
                 .padding(.horizontal, 28).padding(.top, 34).padding(.bottom, 6)
                 switch e.plannerTab {
-                case .apps: AppsTab(m: settings)
                 case .blocking: BlockingTab(m: settings)
                 case .ai: AITab(m: settings)
                 default: DayTab(m: settings)
@@ -128,7 +128,7 @@ struct SidebarStreak: View {
     @EnvironmentObject var e: Engine
     var body: some View {
         let st = e.stats()
-        let level = Rewards.load(goal: st.goal).level
+        let level = e.rewards().level
         HStack(spacing: 10) {
             LevelEmblem(level: level, size: 28, pips: false)
             VStack(alignment: .leading, spacing: 1) {

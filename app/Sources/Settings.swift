@@ -8,7 +8,7 @@ import SwiftUI
 // these pages own, so repeating sessions and calendar choices made elsewhere are never overwritten.
 @MainActor
 enum SettingsWindow {
-    static func open(_ tab: PlannerTab = .apps) { Planner.shared.open(tab: tab) }
+    static func open(_ tab: PlannerTab = .blocking) { Planner.shared.open(tab: tab) }
 }
 
 final class SettingsModel: ObservableObject {
@@ -40,6 +40,9 @@ final class SettingsModel: ObservableObject {
     @Published var earnFreeTime: Bool
     @Published var freePasses: Int
     @Published var autoStart: Bool
+    @Published var weekPlan: Bool
+    @Published var askDayShape: Bool
+    @Published var earnUntil: String
     @Published var calendarAsk: Bool
     @Published var aiProvider: String
     @Published var aiModel: String
@@ -84,6 +87,9 @@ final class SettingsModel: ObservableObject {
         earnFreeTime = c.earn_free_time ?? true
         freePasses = c.free_passes ?? 3
         autoStart = c.auto_start ?? true
+        weekPlan = c.week_plan ?? true
+        askDayShape = c.ask_day_shape ?? true
+        earnUntil = c.earn_until ?? "plan"
         calendarAsk = (c.calendar_mode ?? "ask") != "off"
         let ai = raw["ai"] as? [String: Any] ?? [:]
         aiProvider = (ai["provider"] as? String).map { $0 == "none" ? "" : $0 } ?? ""
@@ -163,6 +169,9 @@ final class SettingsModel: ObservableObject {
             raw["earn_free_time"] = earnFreeTime
             raw["free_passes"] = freePasses
             raw["auto_start"] = autoStart
+            raw["week_plan"] = weekPlan
+            raw["ask_day_shape"] = askDayShape
+            raw["earn_until"] = earnUntil
             raw["calendar_mode"] = calendarAsk ? "ask" : "off"
             // "None" keeps the AI off; the planner then works by hand only.
             raw["ai"] = ["provider": aiProvider.isEmpty ? "none" : aiProvider, "model": aiModel.trimmingCharacters(in: .whitespaces),
@@ -332,12 +341,13 @@ struct StrictnessChoice: View {
 
 // MARK: - Pages
 
-struct AppsTab: View {
+/// The apps a session allows: your lock-in apps and the task rules. The top of the Blocking page.
+struct AppsSections: View {
     @ObservedObject var m: SettingsModel
     @State private var openRule: Int?        // by position, so renaming a rule doesn't close it mid-typing
 
     var body: some View {
-        Form {
+        Group {
             Section {
                 AppGrid(selected: $m.lockinApps, columns: 5, limit: 20)
             } header: { Text("Your lock-in apps") } footer: {
@@ -362,7 +372,6 @@ struct AppsTab: View {
                 Text("A task that mentions a rule's words gets that rule's apps, sites and Claude Code folders. Without a rule, lockin reuses what you allowed last time for a similar task.")
             }
         }
-        .formStyle(.grouped)
     }
 
     /// A binding that survives the rule being deleted while its row is still on screen.
@@ -412,17 +421,23 @@ struct BlockingTab: View {
     @ObservedObject var m: SettingsModel
     var body: some View {
         Form {
+            AppsSections(m: m)
             Section("During a session") { StrictnessChoice(m: m) }
             Section {
-                Toggle("Keep distractions covered until today counts", isOn: $m.earnFreeTime)
+                Toggle("Keep distractions covered until I've earned them", isOn: $m.earnFreeTime)
                 if m.earnFreeTime {
+                    Picker("Earned when", selection: $m.earnUntil) {
+                        Text("Today's plan is done and today counts").tag("plan")
+                        Text("Today counts").tag("goal")
+                    }
                     LabeledContent("5-minute passes a day") {
                         if m.blocking == "hard" { Text("None (Locked)").foregroundStyle(.secondary) }
                         else { Stepper("\(m.freePasses)", value: $m.freePasses, in: 0...10) }
                     }
                 }
             } header: { Text("Earn your free time") } footer: {
-                Text("Outside sessions, the distractions below stay covered until you've focused \(fmtMinutes(m.statsGoal)) today. Breaks are never covered.")
+                Text(m.earnUntil == "plan" ? "Outside sessions, the distractions below stay covered until everything on today's plan is checked off and you've focused \(fmtMinutes(m.statsGoal)). Breaks are never covered."
+                                           : "Outside sessions, the distractions below stay covered until you've focused \(fmtMinutes(m.statsGoal)) today. Breaks are never covered.")
             }
             Section("Distractions") { DistractionGrid(m: m) }
             Section {
@@ -449,9 +464,17 @@ struct DayTab: View {
 
     var body: some View {
         Form {
+            Section("Goal and streak") {
+                LabeledContent("A day counts after") { Stepper("\(m.statsGoal) min focused", value: $m.statsGoal, in: 10...240, step: 5) }
+                LabeledContent("Weekly goal") { Stepper("\(m.weekGoal) days", value: $m.weekGoal, in: 1...7) }
+                Toggle("Remind me in the evening if today hasn't counted", isOn: $m.streakReminderOn)
+                if m.streakReminderOn { DatePicker("Remind me at", selection: $m.streakReminderAt, displayedComponents: .hourAndMinute) }
+                DatePicker("Recap and plan tomorrow at", selection: $m.recapAt, displayedComponents: .hourAndMinute)
+            }
             Section {
                 Toggle("Show my day full screen the first time I use my Mac each day", isOn: $m.morningGate)
                 Picker("Not before", selection: $m.morningHour) { ForEach(3..<12) { h in Text("\(h):00 AM").tag(h) } }
+                Toggle("Ask about breaks and a finish time", isOn: $m.askDayShape)
                 HStack {
                     Spacer()
                     Button("Show it now") { Gate.shared.show() }.controlSize(.small)
@@ -459,8 +482,13 @@ struct DayTab: View {
             } header: { Text("Morning screen") } footer: {
                 Text("To get past it: lock in, start your day, or hold Skip and say why. Skips show up in your recap and stats.")
             }
+            Section {
+                Toggle("Plan my week from my deadlines automatically", isOn: $m.weekPlan)
+            } header: { Text("Your week") } footer: {
+                Text("Give to-do tasks a due date (\u{201C}physics midterm due thu 5h\u{201D}) and lockin spreads the work over the days before it, re-planning each morning and when a deadline changes. A test's work ends the day before it. Your own sessions never move.")
+            }
             Section("Sessions") {
-                Toggle("Remind me when a planned session's time comes", isOn: $m.autoStart)
+                Toggle("Ask me when a planned session's time comes (unanswered counts as missed)", isOn: $m.autoStart)
                 Picker("Breaks", selection: $m.breakRatio) {
                     ForEach(3...6, id: \.self) { r in Text("Your session ÷ \(r)").tag(r) }
                     Text("Always the same length").tag(0)
@@ -472,13 +500,6 @@ struct DayTab: View {
                 }
                 Toggle("Halfway and last-minute check-ins", isOn: $m.checkIns)
                 Toggle("Soft sounds", isOn: $m.sounds)
-            }
-            Section("Goal and streak") {
-                LabeledContent("A day counts after") { Stepper("\(m.statsGoal) min focused", value: $m.statsGoal, in: 10...240, step: 5) }
-                LabeledContent("Weekly goal") { Stepper("\(m.weekGoal) days", value: $m.weekGoal, in: 1...7) }
-                Toggle("Remind me in the evening if today hasn't counted", isOn: $m.streakReminderOn)
-                if m.streakReminderOn { DatePicker("Remind me at", selection: $m.streakReminderAt, displayedComponents: .hourAndMinute) }
-                DatePicker("Recap and plan tomorrow at", selection: $m.recapAt, displayedComponents: .hourAndMinute)
             }
             Section {
                 Toggle("Ask to lock in when a calendar event starts", isOn: $m.calendarAsk)
@@ -681,3 +702,4 @@ struct FlowLayout: Layout {
         return (CGSize(width: maxX, height: y + rowH), pts)
     }
 }
+

@@ -135,6 +135,7 @@ struct NotchShape: Shape {
 
 struct IslandView: View {
     @EnvironmentObject var e: Engine
+    @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
     @EnvironmentObject var g: IslandGeo
     @State private var hover = false
     /// On a level-up card: the level its bar has reached so far (nil until it crosses).
@@ -157,6 +158,7 @@ struct IslandView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
+        .id(e.skinId)   // a new skin redraws the notch too
         .animation(spring, value: e.card?.id)
         .animation(spring, value: e.statsShown)
         .animation(spring, value: hover)
@@ -182,7 +184,11 @@ struct IslandView: View {
         .overlay(NotchShape(radius: radius, ear: IslandView.ear).stroke(Color.white.opacity(0.08), lineWidth: 1).mask(
             LinearGradient(colors: [.clear, .clear, .white], startPoint: .top, endPoint: .bottom)))
         .clipShape(NotchShape(radius: radius, ear: IslandView.ear))
-        .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+        // The shadow comes from the shape alone, drawn behind the content. A .shadow on the whole composited view
+        // (text, icons, the skin wash, the XP bar) gets rasterized during the drop-down's scale animation, and macOS
+        // can paint that as a dark rectangle around the notch.
+        .background(NotchShape(radius: radius, ear: IslandView.ear).fill(Color.black)
+            .shadow(color: .black.opacity(0.35), radius: 14, y: 6))
         .contentShape(NotchShape(radius: radius, ear: IslandView.ear))
         .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.9, anchor: .top)),
                                 removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))))
@@ -221,7 +227,7 @@ struct IslandView: View {
                     Spacer(minLength: 6)
                     iconButton("plus", help: "Add 5 minutes") { e.addFive() }
                     iconButton("stop.fill", help: e.locked && !e.isBreak ? "End early" : "Stop") {
-                        if e.locked && !e.isBreak { e.perform(.confirmStop) } else { e.stopBlock(completed: false) }
+                        e.requestStop()
                     }
                 }
                 GeometryReader { gr in

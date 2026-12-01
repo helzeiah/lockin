@@ -4,11 +4,15 @@ import Foundation
 
 enum CardAction: Hashable {
     case dismiss, backToIt, snoozeDrift, startBreak, startNext, startTen, openPlanner, stop, confirmStop, addFive, startGoal, openStats
-    case planTomorrow
+    case planTomorrow, planWeek
     case startTodo(String), snoozeTodo(String), equipSkin(String)
     case lockInEvent(String), skipEvent(String), neverEvent(String)
     case planListTask(String), planListTaskTomorrow(String), startListTask(String)   // a to-do list task, by id
     case pause, resume
+    case skipTodo(String)                // "Not today" on an Up next reminder: on the record
+    case requestStop, takeBreak, stopForToday
+    case workingOffline                  // "I'm on paper": away from the Mac counts for the rest of the session   // the stop button asks: finished, a break, or done for now
+    case quitAnyway                      // quitting lockin mid-session, confirmed: the session ends as broken
     case moreTime(Int), finishSession   // "Time's up": keep going N more minutes, or call it done
 }
 
@@ -47,6 +51,23 @@ struct Card: Identifiable, Equatable {
     var xp: XPGain? = nil            // after a session: the XP bar fills from before to after
 }
 
+/// The once-a-second clock. Only views that show a running time observe it, so the tick doesn't redraw the whole
+/// lockin window every second (that alone kept SwiftUI busy at about half a CPU core).
+@MainActor
+final class Clock: ObservableObject {
+    static let shared = Clock()
+    var now = Date()   // set every second by tick(); views that show it observe Clock instead
+}
+
+/// Has log.jsonl changed? Its size and modification time, checked with one stat call, so anything read from the log
+/// (stats, XP, history) is worked out again only after a new line is written.
+enum LogStamp {
+    static func current() -> String {
+        let a = try? FileManager.default.attributesOfItem(atPath: Paths.log.path)
+        return "\((a?[.size] as? NSNumber)?.intValue ?? 0)-\((a?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)"
+    }
+}
+
 @MainActor
 final class Engine: ObservableObject {
     static let shared = Engine()
@@ -59,25 +80,30 @@ final class Engine: ObservableObject {
     /// The stats drop-down under the notch.
     @Published var statsShown = false
     @Published var plannerTab: PlannerTab = .plan
+    /// The skin on right now. Views key themselves to it, so equipping one redraws everything (see Skin.equip).
+    @Published var skinId = Skin.current.id
     @Published var planDay: PlanDay = .today
     @Published var flash: Flash?
     private var flashTask: DispatchWorkItem?
     private var checkedIn: (half: Double, last: Double) = (0, 0)   // the session (by start time) each check-in already ran for
     @Published var todos: [Todo] = []
     @Published var tomorrow: [Todo] = []
+    @Published var later: [String: [Todo]] = [:]   // days after tomorrow, by "yyyy-MM-dd"
+    @Published var weekShort: [(String, Int)] = []    // deadline work that didn't fit this week: task, minutes
+    @Published var habitHistory: [String: Set<String>] = [:]   // days each habit was done
+    var weekPlanTask: DispatchWorkItem?
     @Published var chat: [ChatMsg] = []
-    @Published var backlog: [Todo] = []
     @Published var todayShape: DayShape?       // today's breaks and finish time, once you've answered
     @Published var tomorrowShape: DayShape?
     @Published var todayLevel: Commitment?     // how much you can commit to: sessions get cut to its size
     @Published var tomorrowLevel: Commitment?
     @Published var listTasks: [ListTask] = []  // the running to-do list
-    @Published var askingAI: String?           // the list task the AI is thinking up questions for
     @Published var listError: String?
     @Published var breakingDown: String?       // the list task the AI is breaking into steps
     @Published var events: [CalEvent] = []
     private var lastDay = today()
     @Published var planning = false
+    @Published var weekPlanning = false   // Plan my week is working (separate from the AI planner)
     @Published var planError: String?
     /// What the last typed edit did, shown under the plan box for a few seconds ("Done: LeetCode · Essay → 3:00 PM").
     @Published var planNote: String?
@@ -95,10 +121,15 @@ final class Engine: ObservableObject {
     private var snoozeUntil = Date.distantPast
     private var snoozedSites: [String: Date] = [:]
     private var lastOnTask: (app: String, url: String)?
+    /// Where the work was this session, newest first: apps and browser tabs you were on task in (a few, so one you've
+    /// closed since has a fallback). "Back to work" goes to the first one that's still there.
+    private var recentWork: [(app: String, url: String)] = []
+    /// Just sent you back to work: give the switch a moment before covering again (no flicker, no loop).
+    private var coverGraceUntil = Date.distantPast
     private var lastIdleNudge = Date().addingTimeInterval(-30 * 60)
     private var lastBlockEnd = Date.distantPast
     private(set) var nextBreakMinutes = 5      // what the last session earned (Config.breakAfter)
-    private var timeUp: (ends: Double, card: UUID)?   // the "Time's up" card asked for the running session
+    private var timeUp: (ends: Double, card: UUID, deadline: Date)?   // the "Time's up" card asked for the running session
     @Published private(set) var coverShownAt = Date.distantPast
     private var lastCoverSound = Date.distantPast
     private var closeTask: DispatchWorkItem?
@@ -120,6 +151,7 @@ final class Engine: ObservableObject {
         p.apps = apps
         p.strict = true
         p.terminal_ok = terminal
+        if b.offline == true { p.offline_ok = true }   // "on paper" for this session
         p.any_claude = (rule?.projects ?? []).isEmpty ? terminal : false   // no folder rule: any Claude session counts
         return p
     }
@@ -130,7 +162,7 @@ final class Engine: ObservableObject {
         guard let b = block else { return 0 }
         return min(1, max(0, 1 - remaining / Double(b.minutes * 60)))
     }
-    var nextTodo: Todo? { todos.first { !$0.isDone } }
+    var nextTodo: Todo? { todos.first { !$0.isDone && !$0.isHabit } ?? todos.first { !$0.isDone } }   // sessions before habits
     var goal: Int { cfg.stats_goal ?? 25 }
     var todayCounts: Bool { todayMinutes >= goal }
 
@@ -138,8 +170,22 @@ final class Engine: ObservableObject {
     static let snoozesPerBlock = 2
     static let snoozeWait = 10.0
     var locked: Bool { cfg.locked }
-    /// Earning free time: outside sessions, distractions stay covered until today counts.
-    var earning: Bool { (cfg.earn_free_time ?? true) && !todayCounts && !SetupWindow.needed }
+    /// Free time is earned: today counts, and (unless it's set to the goal only) everything on today's plan is done.
+    var freeTimeEarned: Bool {
+        guard todayCounts else { return false }
+        return (cfg.earn_until ?? "plan") == "goal" || todos.allSatisfy(\.isDone)
+    }
+    /// What's still between you and your free time, for the cover.
+    var earnLeft: String {
+        if !todayCounts { let need = max(1, goal - todayMinutes); return "\(need) more focused minute\(need == 1 ? "" : "s") today" }
+        let open = todos.filter { !$0.isDone }
+        return open.count == 1 ? "\(open[0].task), the last thing on today's plan," : "the \(open.count) things left on today's plan"
+    }
+    /// Earning free time: outside sessions, distractions stay covered until it's earned.
+    var earning: Bool { (cfg.earn_free_time ?? true) && !freeTimeEarned && !SetupWindow.needed }
+    /// Quitting lockin mid-session was confirmed (see App.applicationShouldTerminate).
+    var quitConfirmed = false
+    private var lastBreakAsk = 0.0   // when "Break's over" last asked
     private var freePassesKey: String { "freePasses-" + today() }
     var freePassesUsed: Int { UserDefaults.standard.integer(forKey: freePassesKey) }
     var passesLeft: Int {
@@ -160,6 +206,7 @@ final class Engine: ObservableObject {
         reloadTodos()
         restoreSession()
         todayMinutes = finishedToday()
+        habitHistory = Habits.history()
     }
 
     /// Picks the running session back up after a restart. One that ran out while lockin was quit counts up to the quit.
@@ -192,7 +239,10 @@ final class Engine: ObservableObject {
         lastExternalApp = Detect.frontApp() == selfAppName ? "" : Detect.frontApp()
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
             let name = (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.localizedName ?? ""
-            Task { @MainActor in if !name.isEmpty, name != selfAppName { self.lastExternalApp = name } }
+            Task { @MainActor in
+                if !name.isEmpty, name != selfAppName { self.lastExternalApp = name }
+                self.check()   // switching apps gets covered right away, not on the next 2-second check
+            }
         }
         for n in [NSWorkspace.screensDidWakeNotification, NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
             nc.addObserver(forName: n, object: nil, queue: .main) { _ in
@@ -203,35 +253,45 @@ final class Engine: ObservableObject {
             Task { @MainActor in self.morningCheck() }
         }
         refreshEvents()
+        planWeekIfDue()
         DispatchQueue.main.asyncAfter(deadline: .now() + 4) { self.morningCheck() }
     }
 
     func reloadConfig() { if let c = Config.load() { cfg = c; statsCache = nil } }
     func reloadTodos() {
-        let d = TodoDoc.load()      // rolls yesterday's leftovers into the backlog, tomorrow into today
+        let d = TodoDoc.load()      // rolls yesterday's leftovers onto the to-do list, tomorrow into today
         todos = d.items
         tomorrow = d.tomorrow ?? []
+        later = d.later ?? [:]
         chat = d.chat ?? []
-        backlog = d.backlog ?? []
         todayShape = d.shape
         tomorrowShape = d.tomorrow_shape
         todayLevel = d.level
         tomorrowLevel = d.tomorrow_level
         syncListFromPlan(d)
     }
-    func list(_ day: PlanDay) -> [Todo] { day == .today ? todos : tomorrow }
-    func shape(_ day: PlanDay) -> DayShape? { day == .today ? todayShape : tomorrowShape }
-    func level(_ day: PlanDay) -> Commitment? { day == .today ? todayLevel : tomorrowLevel }
+    func list(_ day: PlanDay) -> [Todo] {
+        switch day.offset { case 0: return todos; case 1: return tomorrow; default: return later[day.key()] ?? [] }
+    }
+    func shape(_ day: PlanDay) -> DayShape? { day == .today ? todayShape : day == .tomorrow ? tomorrowShape : nil }
+    func level(_ day: PlanDay) -> Commitment? { day == .today ? todayLevel : day == .tomorrow ? tomorrowLevel : nil }
 
     /// How much you can commit to on a day, saved the moment you pick it: the day is re-cut to its size and re-ordered
     /// hardest first. Picking the same one again clears it (sessions then stay as they are).
     func setLevel(_ level: Commitment?, day: PlanDay) {
+        guard !day.isLater else { return }
         var d = TodoDoc.load()
         if day == .today { d.level = level } else { d.tomorrow_level = level }
         d.save(); reloadTodos()
         appendLog(["type": "commitment", "day": day.rawValue, "level": level?.rawValue ?? ""])
         arrangeDay(day, recut: true)
-        showPlanNote(level.map { "\($0.title) day: \($0.blurb.lowercased()), hardest first" } ?? "No commitment level: sessions stay as they are")
+        showPlanNote(level.map { "\($0.title) energy: \($0.blurb.prefix(1).lowercased() + $0.blurb.dropFirst())" } ?? "Energy cleared: sessions as planned")
+    }
+
+    /// Whether the morning screen asks about breaks and a finish time.
+    func setAskDayShape(_ on: Bool) {
+        editConfig { $0["ask_day_shape"] = on }
+        reloadConfig()
     }
 
     func refreshEvents() {
@@ -256,7 +316,7 @@ final class Engine: ObservableObject {
             let history = TaskMatch.history()
             for p in parsed {
                 let minutes = p.minutes ?? 45
-                let start = p.start ?? (day == .today ? soonestSlot(minutes: minutes) : "")
+                let start = day.isLater ? "" : p.start ?? (day == .today ? soonestSlot(minutes: minutes) : "")
                 let match = TaskMatch.apps(for: p.task, cfg: cfg, history: history)
                 DispatchQueue.main.sync {
                     self.addTodo(task: p.task, minutes: minutes, start: start, day: day, apps: match.apps, rule: match.rule, pinned: p.start != nil)
@@ -269,7 +329,14 @@ final class Engine: ObservableObject {
     /// What you typed into the plan box, without any AI: new tasks get a time and their apps, and edits change the
     /// session they mean ("done leetcode", "essay at 3pm", "push emails to tomorrow", "make essay 30 min", "free at 8").
     func applyTyped(_ text: String, day: PlanDay) {
-        let commands = PlanParser.commands(text)
+        // "typing practice 15 daily": a new daily habit rather than a session.
+        var rest: [String] = []
+        for part in text.components(separatedBy: CharacterSet(charactersIn: "\n,;")) {
+            if let r = part.range(of: #"(?i)\s+(daily|every ?day|each day)\s*$"#, options: .regularExpression) {
+                addHabit(String(part[..<r.lowerBound]))
+            } else { rest.append(part) }
+        }
+        let commands = PlanParser.commands(rest.joined(separator: "\n"))
         guard !commands.isEmpty else { return }
         var notes: [String] = [], adds: [ParsedTask] = []
         func missing(_ q: String) { notes.append("Nothing on the plan matches \"\(q)\"") }
@@ -329,7 +396,7 @@ final class Engine: ObservableObject {
 
     /// Re-times everything not done yet, in order, starting at `start` with 5-minute breaks. Returns how many moved.
     @discardableResult func reflow(from start: String, day: PlanDay) -> Int {
-        guard var t0 = parseHHMM(start, on: day == .today ? Date() : tomorrowDate()) else { return 0 }
+        guard !day.isLater, var t0 = parseHHMM(start, on: day == .today ? Date() : day.date()) else { return 0 }
         var d = TodoDoc.load(), n = 0
         d.edit(day) { list in
             for i in list.indices where !list[i].isDone {
@@ -345,6 +412,7 @@ final class Engine: ObservableObject {
     /// the clock and the plan day disagree. Tomorrow's sessions only move out of the way of its breaks and finish time.
     @discardableResult func shiftPlan(from: Date, freed: (start: Date, end: Date)? = nil, last: String? = nil, day: PlanDay = .today) -> Int {
         let (now, busy, end) = bounds(day)
+        if day.isLater { return 0 }
         if day == .today { guard Calendar.current.isDate(Stats.day(of: now), inSameDayAs: now) else { return 0 } }
         var d = TodoDoc.load()
         let list = d.list(day)
@@ -359,21 +427,25 @@ final class Engine: ObservableObject {
     /// What a day's sessions fit around: its "now" (tomorrow: its start), calendar events and your breaks, and when
     /// work stops (your finish time, else the day_end setting).
     func bounds(_ day: PlanDay) -> (now: Date, busy: [(Date, Date)], end: Date) {
-        let now = day == .today ? Date() : tomorrowDate()
-        let shape = day == .today ? todayShape : tomorrowShape
+        let now = day == .today ? Date() : day.date()
+        let shape = self.shape(day)
         let busy = (day == .today ? events.filter { !$0.allDay }.map { ($0.start, $0.end) } : []) + (shape?.busy(on: now) ?? [])
-        return (now, busy, parseHHMM(shape?.finish ?? cfg.day_end ?? "23:30", on: now) ?? now)
+        var end = parseHHMM(shape?.finish ?? cfg.day_end ?? "23:30", on: now) ?? now
+        // "Done by 12:30 AM" means the night after the day (the plan day runs to 4am), not that morning.
+        if Calendar.current.component(.hour, from: end) < Stats.dayStartsAt { end = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: day.date())).flatMap { parseHHMM(hhmm(end), on: $0) } ?? end }
+        return (now, busy, end)
     }
 
     /// Your answer to "when are your breaks, and when do you finish?" for a day: saved with the plan, remembered as the
     /// starting point next time, and the plan moves to fit it.
     func setShape(_ shape: DayShape, day: PlanDay) {
+        guard !day.isLater else { return }
         var d = TodoDoc.load()
         if day == .today { d.shape = shape } else { d.tomorrow_shape = shape }
         d.save(); reloadTodos()
         DayShape.last = shape
         let timed = Set(list(day).filter { !$0.isDone && !($0.start ?? "").isEmpty }.map(\.id))
-        let n = shiftPlan(from: day == .today ? planAnchor : tomorrowDate(), day: day)
+        let n = shiftPlan(from: day == .today ? planAnchor : day.date(), day: day)
         let dropped = list(day).filter { timed.contains($0.id) && ($0.start ?? "").isEmpty }.count
         appendLog(["type": "day_shape", "day": day.rawValue, "breaks": shape.breaks.map { "\($0.start)+\($0.minutes)" }, "finish": shape.finish ?? ""])
         if dropped > 0 { showPlanNote("\(dropped) session\(dropped == 1 ? "" : "s") won't fit before \(clockLabel(shape.finish ?? cfg.day_end ?? "23:30")). Shorten or move \(dropped == 1 ? "it" : "them")") }
@@ -397,20 +469,18 @@ final class Engine: ObservableObject {
         d.save(); reloadTodos()
     }
 
-    /// Edits a to-do wherever it is (today, tomorrow or the backlog). Only the fields passed change. A new time is one
+    /// Edits a session wherever it is this week. Only the fields passed change. A new time is one
     /// you chose, so the plan flows around it (pinned) until it goes by.
     func updateTodo(_ id: String, task: String? = nil, start: String? = nil, minutes: Int? = nil, apps: [String]? = nil) {
         var d = TodoDoc.load()
         func apply(_ t: inout Todo) {
             if let task { t.task = task }
-            if let start, start != t.start { t.start = start; t.pinned = start.isEmpty ? nil : true }
-            if let minutes { t.minutes = minutes }
+            if let start, start != t.start { t.start = start; t.pinned = start.isEmpty ? nil : true; t.auto = nil }
+            if let minutes, minutes != t.minutes { t.minutes = minutes; t.auto = nil; t.full = nil }   // yours now: re-planning leaves it
             if let apps { t.apps = apps }
         }
         let onToday = d.items.contains { $0.id == id }
-        if let i = d.items.firstIndex(where: { $0.id == id }) { apply(&d.items[i]) }
-        else if let i = d.tomorrow?.firstIndex(where: { $0.id == id }) { apply(&d.tomorrow![i]) }
-        else if let i = d.backlog?.firstIndex(where: { $0.id == id }) { apply(&d.backlog![i]) }
+        if d.day(of: id) != nil { d.update(id, apply) }
         else { return }
         d.sortItems(); d.save(); reloadTodos()
         if onToday, start != nil || minutes != nil { shiftPlan(from: planAnchor) }   // anything it now overlaps moves out of the way
@@ -422,33 +492,24 @@ final class Engine: ObservableObject {
     }
     func deleteTodo(_ id: String) {
         var d = TodoDoc.load()
-        d.items.removeAll { $0.id == id }; d.tomorrow?.removeAll { $0.id == id }
+        d.remove(id)
         d.save(); reloadTodos()
     }
-    /// Moves a to-do between today and tomorrow (keeping its time).
+    /// Moves a session to another day this week. It keeps its time between today and tomorrow; later days are untimed.
+    /// Moved by hand, it's yours: the week planner won't move it again.
     func move(_ id: String, to day: PlanDay) {
         var d = TodoDoc.load()
-        guard let t = (d.items + (d.tomorrow ?? [])).first(where: { $0.id == id }) else { return }
-        d.items.removeAll { $0.id == id }; d.tomorrow?.removeAll { $0.id == id }
+        guard var t = d.week.first(where: { $0.todo.id == id })?.todo else { return }
+        d.remove(id)
+        t.auto = nil
+        if day.isLater { t.start = ""; t.pinned = nil }
         d.edit(day) { $0.append(t) }
         d.save(); reloadTodos()
     }
-    func addFromBacklog(_ t: Todo) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let start = soonestSlot(minutes: t.minutes)
-            Task { @MainActor in
-                var d = TodoDoc.load()
-                d.backlog?.removeAll { $0.id == t.id }
-                var item = t; item.from = nil; item.start = start; item.done = false; item.why = ""
-                d.items.append(item); d.sortItems(); d.save(); self.reloadTodos()
-            }
-        }
-    }
-    func dropFromBacklog(_ id: String) { var d = TodoDoc.load(); d.backlog?.removeAll { $0.id == id }; d.save(); reloadTodos() }
-    func clearBacklog() { var d = TodoDoc.load(); d.backlog = []; d.save(); reloadTodos() }
     func clearDay(_ day: PlanDay = .today) {
         var d = TodoDoc.load()
-        if day == .today { d.items = []; d.chat = [] } else { d.tomorrow = [] }
+        d.edit(day) { $0 = [] }
+        if day == .today { d.chat = [] }
         d.save(); reloadTodos()
     }
 
@@ -461,10 +522,7 @@ final class Engine: ObservableObject {
     func setRepeat(_ t: Todo, days: [Int]?) {
         var list = routines
         var d = TodoDoc.load()
-        func mark(_ source: String?, _ ref: String?) {
-            if let i = d.items.firstIndex(where: { $0.id == t.id }) { d.items[i].source = source; d.items[i].ref = ref }
-            if let i = d.tomorrow?.firstIndex(where: { $0.id == t.id }) { d.tomorrow![i].source = source; d.tomorrow![i].ref = ref }
-        }
+        func mark(_ source: String?, _ ref: String?) { d.update(t.id) { $0.source = source; $0.ref = ref; $0.auto = nil } }
         if let days, !days.isEmpty {
             let id = t.isRoutine ? (t.ref ?? Todo.newId()) : Todo.newId()
             let r = Routine(id: id, task: t.task, minutes: t.minutes, start: (t.start ?? "").isEmpty ? "09:00" : t.start!, days: days.sorted(), apps: t.apps)
@@ -479,7 +537,7 @@ final class Engine: ObservableObject {
         reloadTodos()
     }
     func deleteRoutine(_ id: String) { saveRoutines(routines.filter { $0.id != id }) }
-    private func saveRoutines(_ list: [Routine]) {
+    func saveRoutines(_ list: [Routine]) {
         let arr = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(list))) ?? []
         editConfig { $0["routines"] = arr }
         reloadConfig()
@@ -503,8 +561,9 @@ final class Engine: ObservableObject {
         let t = Date().timeIntervalSince1970
         block = ActiveBlock(kind: "focus", name: ruleName ?? task ?? "Focus", task: task, todoId: todoId, started: t,
                             ends: t + Double(m * 60), minutes: m, offSeconds: 0, apps: apps, rule: ruleName)
-        driftSince = nil; lastNudge = nil; snoozeUntil = .distantPast; snoozedSites = [:]; lastOnTask = nil; drifting = false; blocked = nil
+        driftSince = nil; lastNudge = nil; snoozeUntil = .distantPast; snoozedSites = [:]; lastOnTask = nil; recentWork = []; drifting = false; blocked = nil
         block?.activeSeconds = 0; block?.offlineSeconds = 0; block?.idleSeconds = 0; lastEval = nil
+        if let task, TaskMatch.offline(for: task, history: TaskMatch.history()) { block?.offline = true }   // paper work, as before
         appendLog(["type": "block_start", "name": block!.name, "minutes": m, "task": task ?? "", "apps": apps])
         persist()
         if let todoId, todos.contains(where: { $0.id == todoId }) {   // started early or late: the rest of today moves to fit
@@ -558,6 +617,7 @@ final class Engine: ObservableObject {
     /// Picks the session back up with the time it had left.
     func resume() {
         guard var b = block, let at = b.pausedAt else { return }
+        b.breakEnds = nil
         let away = Date().timeIntervalSince1970 - at
         b.ends += away; b.pausedSeconds = (b.pausedSeconds ?? 0) + away; b.pausedAt = nil
         block = b; lastEval = nil; persist()
@@ -578,28 +638,36 @@ final class Engine: ObservableObject {
             }
             return
         }
-        let elapsed = Int(b.lockedSeconds(at: Date().timeIntervalSince1970) / 60)   // paused time isn't locked in
+        // Paused time isn't locked in, and nor is time after it ran out (asleep, or the "Time's up" card waiting).
+        let elapsed = Int(b.lockedSeconds(at: min(Date().timeIntervalSince1970, b.endsAt(Date().timeIntervalSince1970))) / 60)
         nextBreakMinutes = cfg.breakAfter(elapsed)   // the break scales with how long you were locked in
         // Only real work counts: active minutes, plus away time on offline-ok tasks. (Old sessions: elapsed minus off-task.)
         let focused = b.tracked ? min(elapsed, b.countedMinutes) : max(0, elapsed - Int(b.offSeconds / 60))
         let idleMin = Int(((b.idleSeconds ?? 0) / 60).rounded())
         let activeMin = Int(((b.activeSeconds ?? 0) / 60).rounded()), offlineMin = Int(((b.offlineSeconds ?? 0) / 60).rounded())
-        let rBefore = Rewards.load(goal: goal)   // read before this session is in the log
+        let rBefore = rewards()   // read before this session is in the log
         var entry: [String: Any] = ["type": "block_end", "ts": logTimestamp(), "name": b.name, "task": b.task ?? "", "completed": completed,
-                                    "how": completed ? "timer" : how, "planned_min": b.minutes, "elapsed_min": elapsed, "focused_min": focused,
-                                    "active_min": activeMin, "offline_min": offlineMin, "idle_min": idleMin, "apps": b.apps ?? []]
+                                    "how": completed ? (how == "stopped" ? "timer" : how) : how, "planned_min": b.minutes, "elapsed_min": elapsed, "focused_min": focused,
+                                    "active_min": activeMin, "offline_min": offlineMin, "idle_min": idleMin, "apps": b.apps ?? [], "offline": b.offline ?? false]
+        // The apps that actually had your attention (a minute or more), so the next similar task gets those.
+        let used = (b.used ?? [:]).filter { $0.value >= 60 }.mapValues { Int($0 / 60) }
+        if !used.isEmpty { entry["used"] = used }
         entry["sig"] = Integrity.sign(entry)
         appendLog(entry)
+        if let id = b.todoId, let tid = TodoDoc.load().week.first(where: { $0.todo.id == id })?.todo.task_id, focused > 0 {
+            updateListTask(tid) { $0.worked = ($0.worked ?? 0) + focused }   // counts down what's left to plan for it
+        }
         if let id = b.todoId {
             let ran = slot(of: id).map { (start: $0.start, end: Date(timeIntervalSince1970: b.ends)) }
-            if completed { setDone(id, true, shift: false) }
+            if completed { setDone(id, true, shift: false, credit: false) }   // its minutes were credited above
             else { addSpent(id, Int((b.lockedSeconds(at: Date().timeIntervalSince1970) / 60).rounded())) }   // resume with what's left
             // The rest of today moves to fit, after a break; what's left of a session ended early goes after the others.
             shiftPlan(from: Date().addingTimeInterval(Double(nextBreakMinutes) * 60), freed: ran, last: completed ? nil : id)
         }
+        defer { if !silent { checkDayDone() } }   // the whole plan done: the reward screen
         let before = todayMinutes
         let st = stats()
-        let rAfter = Rewards.load(goal: goal)
+        let rAfter = rewards()
         todayMinutes = st.todayMinutes
         guard !silent else { return }
         let xp = xpGain(rBefore.xp, rAfter.xp, worked: activeMin + offlineMin / 2, planned: b.minutes, completed: completed)
@@ -626,12 +694,7 @@ final class Engine: ObservableObject {
                 show(Card(icon: "flame.fill", tint: "orange", title: "\(st.streak)-day streak", subtitle: m, buttons: breakButtons, xp: xp))
                 return
             }
-            if perfectDay() {
-                play("Hero", volume: 0.5)
-                show(Card(icon: "star.fill", tint: "orange", title: "Perfect day", subtitle: "Every session you planned, done · \(fmtMinutes(st.todayMinutes)) focused",
-                          buttons: [CardButton(label: "Plan tomorrow", action: .planTomorrow), CardButton(label: "Nice", action: .dismiss, primary: true)], xp: xp))
-                return
-            }
+            _ = perfectDay()   // the badge; the reward screen celebrates it (checkDayDone, below)
             play(hitGoal ? "Hero" : "Glass", volume: hitGoal ? 0.5 : 0.45)
             let idleNote = idleMin >= 2 ? " · \(idleMin) idle min didn't count" : ""
             let line = hitGoal ? "Today counts · \(st.streak)-day streak" : "\(fmtMinutes(st.todayMinutes)) today" + (st.todayMinutes < goal ? " · \(goal - st.todayMinutes) min to make today count" : "")
@@ -718,7 +781,12 @@ final class Engine: ObservableObject {
         case .startTen: if let t = nextTodo { startTodo(t, minutes: 10) }
         case .openPlanner: Planner.shared.open()
         case .planTomorrow: planDay = .tomorrow; Planner.shared.open(day: .tomorrow)
+        case .planWeek: planWeek()
         case .stop: stopBlock(completed: false)
+        case .requestStop: requestStop()
+        case .workingOffline: setOffline(true)
+        case .takeBreak: takeBreak()
+        case .stopForToday: if locked { perform(.confirmStop) } else { stopBlock(completed: false) }
         case .confirmStop:
             show(Card(icon: "exclamationmark.lock.fill", tint: "red", title: "End this session early?",
                       subtitle: "It counts as ended early in your stats. \(fmtTime(remaining)) left.",
@@ -732,13 +800,19 @@ final class Engine: ObservableObject {
         case .snoozeTodo(let id):
             if let t = todos.first(where: { $0.id == id }) {
                 appendLog(["type": "postponed", "task": t.task, "minutes": 10])
+                promptedTodos.remove(id)
                 updateTodo(id, start: hhmm(Date().addingTimeInterval(600)))
             }
         case .equipSkin(let id): Skin.equip(id)
+        case .skipTodo(let id): if let t = todos.first(where: { $0.id == id }) { noteMissed(t, how: "skipped") }
+        case .quitAnyway:
+            stopBlock(completed: false, silent: true, how: "quit")
+            quitConfirmed = true
+            NSApp.terminate(nil)
         case .pause: pause()
         case .resume: resume()
         case .moreTime(let m): moreTime(m)
-        case .finishSession: timeUp = nil; stopBlock(completed: true)
+        case .finishSession: let early = remaining > 1; timeUp = nil; stopBlock(completed: true, how: early ? "finished" : "stopped")
         case .planListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .today) }
         case .planListTaskTomorrow(let id): if let t = listTasks.first(where: { $0.id == id }) { planFromList([t], day: .tomorrow) }
         case .startListTask(let id): if let t = listTasks.first(where: { $0.id == id }) { startFromList(t) }
@@ -751,6 +825,79 @@ final class Engine: ObservableObject {
         case .neverEvent(let id):
             if let ev = events.first(where: { $0.id == id }) { ignoreEvent(ev.title) }
         }
+    }
+
+    /// The stop button: did you finish, or is it a break? Finishing ends it as done, a break pauses it until the
+    /// break's over, and stopping for now ends it early (no XP; Locked mode asks once more).
+    func requestStop() {
+        guard let b = block else { return }
+        if b.kind == "break" { stopBlock(completed: false); return }
+        let breakMin = cfg.breakAfter(max(5, Int(b.lockedSeconds(at: Date().timeIntervalSince1970) / 60)))
+        show(Card(icon: "hand.raised.fill", tint: "green", title: "Stopping \(b.task ?? "this session")?",
+                  subtitle: "\(fmtTime(remaining)) left. Finished it, or taking a \(breakMin)-minute break?",
+                  buttons: [CardButton(label: "Stop for now", action: .stopForToday), CardButton(label: "Break \(breakMin) min", action: .takeBreak),
+                            CardButton(label: "Finished", action: .finishSession, primary: true)]), close: 20)
+    }
+
+    /// Working off the Mac (paper, a book): time away counts for the rest of this session (at half XP, like any away
+    /// time), and the next similar task starts that way.
+    func setOffline(_ on: Bool) {
+        guard block?.kind == "focus" else { return }
+        block?.offline = on ? true : nil; persist()
+        driftSince = nil; lastNudge = nil; drifting = false
+        appendLog(["type": "offline", "task": block?.task ?? "", "on": on])
+        showFlash(on ? "On paper: time away counts" : "Back on the Mac", icon: on ? "doc.text.fill" : "laptopcomputer", tint: "green")
+    }
+
+    /// A break in the middle of a session: it's paused (the clock stops, covers come down) until the break's up. Then
+    /// lockin asks you back every couple of minutes, and 10 minutes after the break should have ended the session
+    /// carries on by itself, covers and all. The break is saved with the session, so a restart doesn't make it endless.
+    func takeBreak() {
+        guard let b = block, b.kind == "focus" else { return }
+        let m = cfg.breakAfter(max(5, Int(b.lockedSeconds(at: Date().timeIntervalSince1970) / 60)))
+        pause()
+        let ends = Date().addingTimeInterval(Double(m * 60))
+        block?.breakEnds = ends.timeIntervalSince1970; persist()
+        appendLog(["type": "mid_break", "task": b.task ?? "", "minutes": m])
+        showFlash("Break · back at \(ends.formatted(date: .omitted, time: .shortened))", icon: "cup.and.saucer.fill", tint: "orange")
+    }
+    var onBreak: Bool { block?.breakEnds != nil && isPaused }
+
+    /// The break's over: back to it (asked again every 2 minutes), and after 10 more minutes it resumes by itself.
+    func breakOver() {
+        guard let b = block, let endsAt = b.breakEnds, b.isPaused else { return }
+        let now = Date().timeIntervalSince1970
+        guard now >= endsAt else { return }
+        if now >= endsAt + 600 {
+            if card?.title == "Break's over" { card = nil }
+            resume()
+            showFlash("Break's over. Back to \(b.task ?? "it")", icon: "lock.fill", tint: "green")
+            return
+        }
+        guard card == nil, now - lastBreakAsk >= 120 else { return }
+        lastBreakAsk = now
+        play("Glass", volume: 0.45)
+        show(Card(icon: "cup.and.saucer.fill", tint: "orange", title: "Break's over",
+                  subtitle: "Back to \(b.task ?? "it")? \(fmtTime(remaining)) left. It starts again by itself in \(max(1, Int((endsAt + 600 - now) / 60))) min.",
+                  buttons: [CardButton(label: "Stop for now", action: .stopForToday), CardButton(label: "Back to it", action: .resume, primary: true)]))
+    }
+
+    /// A planned session that didn't happen: logged (it shows in Stats, the recap and tomorrow's morning screen) and
+    /// marked on the plan. It stays on the plan; the day moves on around it.
+    func noteMissed(_ t: Todo, how: String) {
+        appendLog(["type": "missed", "task": t.task, "how": how, "planned": t.start ?? ""])
+        var d = TodoDoc.load()
+        d.update(t.id) { $0.missed = ($0.missed ?? 0) + 1 }
+        d.save(); reloadTodos(); statsCache = nil
+        showFlash(how == "skipped" ? "Skipped \(t.task). It's on the record" : "Missed \(t.task). It's on the record", icon: "xmark.circle", tint: "orange")
+    }
+
+    /// lockin was asked to quit during a session (⌘Q, the Quit button, the menu): ask first. Quitting counts as
+    /// breaking the session. Logging out or shutting down is never stopped.
+    func askToQuit() {
+        show(Card(icon: "exclamationmark.lock.fill", tint: "red", title: "Quit in the middle of \(block?.task ?? "a session")?",
+                  subtitle: "It ends as broken: no XP, and it's on your record. \(fmtTime(remaining)) left.",
+                  buttons: [CardButton(label: "Quit anyway", action: .quitAnyway), CardButton(label: "Keep going", action: .dismiss, primary: true)]), close: 15)
     }
 
     func ignoreEvent(_ title: String) {
@@ -781,21 +928,39 @@ final class Engine: ObservableObject {
         s.volume = volume; s.play()
     }
 
-    /// Stats for the views. Reading the log is cheap but views redraw every second, so it's kept for 20 seconds.
-    private var statsCache: (at: Date, session: Double?, value: Stats)?
+    /// Stats for the views, worked out again only when the log changes (or, during a session, once a minute for its
+    /// live minutes, or when the day turns over).
+    private var statsCache: (key: String, value: Stats)?
     func stats() -> Stats {
-        if let c = statsCache, Date().timeIntervalSince(c.at) < 20, c.session == block?.started { return c.value }
+        let key = "\(LogStamp.current())|\(block?.started ?? 0)|\(block == nil ? 0 : Int(Date().timeIntervalSince1970 / 60))|\(today())|\(goal)"
+        if let c = statsCache, c.key == key { return c.value }
         let s = Stats.load(goal: goal, weekGoal: cfg.stats_week_goal ?? 5, live: block)
-        statsCache = (Date(), block?.started, s)
+        statsCache = (key, s)
         return s
     }
+    private var finishedCache: (key: String, value: Int)?
     /// Today's minutes from finished sessions only (what "today counts" and earning free time go by).
-    func finishedToday() -> Int { Stats.load(goal: goal, weekGoal: cfg.stats_week_goal ?? 5, live: nil).todayMinutes }
+    func finishedToday() -> Int {
+        let key = "\(LogStamp.current())|\(today())|\(goal)"
+        if let c = finishedCache, c.key == key { return c.value }
+        let m = Stats.load(goal: goal, weekGoal: cfg.stats_week_goal ?? 5, live: nil).todayMinutes
+        finishedCache = (key, m)
+        return m
+    }
+    private var rewardsCache: (key: String, value: Rewards)?
+    /// XP, level and badges: read from the log (checking every signature) only when it has changed.
+    func rewards() -> Rewards {
+        let key = "\(LogStamp.current())|\(goal)"
+        if let c = rewardsCache, c.key == key { return c.value }
+        let r = Rewards.load(goal: goal)
+        rewardsCache = (key, r)
+        return r
+    }
 
     func tapIsland() {
         guard let b = block else { return }
         if card != nil { card = nil; return }
-        let stop = CardButton(label: locked && !isBreak ? "End early…" : "Stop", action: locked && !isBreak ? .confirmStop : .stop)
+        let stop = CardButton(label: "Stop", action: isBreak ? .stop : .requestStop)
         if b.isPaused {
             show(Card(icon: "pause.fill", tint: "white", title: b.task ?? "Paused", subtitle: "Paused · \(fmtTime(remaining)) left",
                       buttons: [stop, CardButton(label: "Resume", action: .resume, primary: true)]), close: 8)
@@ -811,27 +976,35 @@ final class Engine: ObservableObject {
 
     private func tick() {
         now = Date()
+        if block != nil || blocked != nil || card?.countdown != nil { Clock.shared.now = now }   // nothing to count down: no redraw
+        if isPaused, let t = timeUp {   // paused while "Time's up" was asking: it waits for the resume
+            if card?.id == t.card { card = nil }
+            timeUp = nil
+        }
         if let c = card, let at = c.countdown, now >= at, let action = c.onTimeout { perform(action); return }
         if let b = block, !b.isPaused, now.timeIntervalSince1970 >= b.ends {
             guard b.kind == "focus" else { stopBlock(completed: false); return }
-            // Time's up: ask whether it's finished before ending it. The card's gone without an answer (another card
-            // took its place): it's done.
+            // Time's up: ask whether it's finished before ending it. Unanswered for a minute, it's done. If something
+            // else closed the card in the meantime (the window, the notch, another card), it comes back to ask.
             if timeUp?.ends != b.ends { askTimeUp(b) }
-            else if card?.id != timeUp?.card { stopBlock(completed: true) }
+            else if let t = timeUp, now >= t.deadline { stopBlock(completed: true) }
+            else if card == nil, let t = timeUp { askTimeUp(b, until: t.deadline) }
             return
         }
         checkIns()
+        if block?.breakEnds != nil { breakOver() }
     }
 
     /// "Time's up. Not finished?": add 5, 10 or 30 minutes to the same session, or call it done. Unanswered for a
     /// minute, it's done.
-    private func askTimeUp(_ b: ActiveBlock) {
-        play("Glass", volume: 0.4)
+    private func askTimeUp(_ b: ActiveBlock, until deadline: Date? = nil) {
+        if deadline == nil { play("Glass", volume: 0.4) }
+        let deadline = deadline ?? Date().addingTimeInterval(60)
         let c = Card(icon: "hourglass", tint: "green", title: b.task ?? "Time's up", subtitle: "Time's up. Not finished? Add a few minutes",
                      buttons: [CardButton(label: "+5", action: .moreTime(5)), CardButton(label: "+10", action: .moreTime(10)),
                                CardButton(label: "+30 min", action: .moreTime(30)), CardButton(label: "Done", action: .finishSession, primary: true)],
-                     countdown: Date().addingTimeInterval(60), onTimeout: .finishSession)
-        timeUp = (b.ends, c.id)
+                     countdown: deadline, onTimeout: .finishSession)
+        timeUp = (b.ends, c.id, deadline)
         card = nil; show(c)
     }
 
@@ -859,7 +1032,7 @@ final class Engine: ObservableObject {
         }
     }
 
-    private func check() {
+    func check() {
         guard !checking, !gateShown else { if gateShown { blocked = nil }; return }
         if let b = block, b.kind == "focus", !b.isPaused, let p = preset {   // paused: no covers, no drift
             checking = true
@@ -870,7 +1043,7 @@ final class Engine: ObservableObject {
                 let frame = Detect.windowFrame(of: ctx.app)
                 Task { @MainActor in self.evaluate(ctx, idle: idle, realIdle: realIdle, frame: frame, preset: p); self.checking = false }
             }
-        } else if block == nil, earning {
+        } else if (block == nil || (isPaused && !onBreak)), earning {
             checking = true
             DispatchQueue.global(qos: .userInitiated).async {
                 let ctx = Detect.context(terminals: false)
@@ -916,6 +1089,15 @@ final class Engine: ObservableObject {
         } else if blocked != nil { blocked = nil }
 
         if state == "on", anyIn(c.app, cfg.always_ok_apps) == nil { lastOnTask = (c.app, c.url) }
+        // Work happens in allowed browsers too (docs, LeetCode): any page there that isn't a distraction is work.
+        let worky = state == "on" || (state == "neutral" && anyIn(c.app, p.apps) != nil)
+        // A blank or internal browser page (new tab, settings) isn't where the work was.
+        let realPage = Detect.browsers[c.app] == nil || (c.url.contains(".") && !c.url.hasPrefix("about:") && !c.url.contains("://newtab") && !c.url.hasPrefix("chrome:"))
+        if worky, realPage, blocked == nil, !neverCover(c.app) || anyIn(c.app, p.apps) != nil, c.app != selfAppName, !Detect.systemApps.contains(c.app) {
+            recentWork.removeAll { $0.app == c.app && $0.url == c.url }
+            recentWork.insert((c.app, c.url), at: 0)
+            if recentWork.count > 6 { recentWork.removeLast() }
+        }
         if p.offline_ok == true {
             if idle > (cfg.away_seconds ?? 45), state == "off" { state = "on" }
         } else if idle > (cfg.mac_away_seconds ?? 180) {
@@ -925,7 +1107,10 @@ final class Engine: ObservableObject {
         // What this moment earns: on task with real input lately counts; away on an offline-ok task counts; just
         // being here (or a mouse jiggler) doesn't.
         if state != "off" {
-            if realIdle < Engine.activeWindow { b.activeSeconds = (b.activeSeconds ?? 0) + dt }
+            if realIdle < Engine.activeWindow {
+                b.activeSeconds = (b.activeSeconds ?? 0) + dt
+                if !c.app.isEmpty, c.app != selfAppName { b.used = b.used ?? [:]; b.used![c.app, default: 0] += dt }   // learned from next time
+            }
             else if p.offline_ok == true { b.offlineSeconds = (b.offlineSeconds ?? 0) + dt }
             else { b.idleSeconds = (b.idleSeconds ?? 0) + dt }
             block = b
@@ -943,9 +1128,15 @@ final class Engine: ObservableObject {
         if due, blocked == nil {
             if lastNudge == nil { appendLog(["type": "drift", "name": b.name, "what": what ?? ""]); play("Bottle", volume: 0.3) }
             lastNudge = Date()
-            show(Card(icon: away ? "moon.zzz.fill" : "eye.fill", tint: "red", title: what ?? "Off task",
-                      subtitle: "\(fmtTime(remaining)) left in \(b.task ?? "this session")",
-                      buttons: [CardButton(label: "5 more min", action: .snoozeDrift), CardButton(label: "Back to it", action: .backToIt, primary: true)]), close: 8)
+            if away {   // likely reading or writing on paper: one tap makes away time count
+                show(Card(icon: "moon.zzz.fill", tint: "red", title: what ?? "Away",
+                          subtitle: "\(fmtTime(remaining)) left in \(b.task ?? "this session"). Working on paper or a book?",
+                          buttons: [CardButton(label: "I'm on paper", action: .workingOffline, primary: true), CardButton(label: "Back to it", action: .backToIt)]), close: 30)
+            } else {
+                show(Card(icon: "eye.fill", tint: "red", title: what ?? "Off task",
+                          subtitle: "\(fmtTime(remaining)) left in \(b.task ?? "this session")",
+                          buttons: [CardButton(label: "5 more min", action: .snoozeDrift), CardButton(label: "Back to it", action: .backToIt, primary: true)]), close: 8)
+            }
         }
     }
 
@@ -962,6 +1153,7 @@ final class Engine: ObservableObject {
     /// Shows the cover, or moves it along with its window. A new cover is logged (the recap counts it) and plays a
     /// soft sound, at most every 30 seconds. In Locked mode a covered app gets hidden a moment later.
     private func cover(_ new: Blocked) {
+        if Date() < coverGraceUntil { return }   // you're on your way back to work
         let fresh = blocked?.app != new.app || blocked?.site != new.site || blocked?.kind != new.kind
         if fresh {
             appendLog(["type": "blocked", "name": block?.name ?? "free time", "what": new.site.isEmpty ? new.app : new.site])
@@ -1045,60 +1237,66 @@ final class Engine: ObservableObject {
                                                    : "tell application \"\(Detect.escape(app))\" to close active tab of front window")
         blocked = nil
     }
+    /// "Back to work": takes you to where you were working, not just away from the distraction.
+    /// 1. The last work page or app this session that's still open (a browser tab is found in any window).
+    /// 2. A task rule's site, if one's open.
+    /// 3. In the same browser: its first tab that isn't a distraction, else a new tab.
+    /// 4. One of the session's apps (opened if it isn't running).
+    /// A covered app is hidden on the way (it isn't part of this). Covers wait a moment while the switch happens.
     func backToWork() {
-        let app = blocked?.app ?? Detect.frontApp()
+        let covered = blocked
+        let app = covered?.app ?? Detect.frontApp()
+        let isBrowser = Detect.browsers[app] != nil
         blocked = nil
-        if Detect.browsers[app] == "chromium", let sites = preset?.sites, !sites.isEmpty {
-            let keys = sites.map { "\"\(Detect.escape($0))\"" }.joined(separator: ",")
-            let src = """
-            set keys to {\(keys)}
-            tell application "\(Detect.escape(app))"
-              repeat with w in windows
-                set i to 0
-                repeat with t in tabs of w
-                  set i to i + 1
-                  repeat with k in keys
-                    if (URL of t) contains (k as text) then
-                      set active tab index of w to i
-                      set index of w to 1
-                      return "ok"
-                    end if
-                  end repeat
-                end repeat
-              end repeat
-            end tell
-            return "none"
-            """
-            if Detect.osa(src) == "ok" { return }
+        coverGraceUntil = Date().addingTimeInterval(3)
+        let work = recentWork, sites = preset?.sites ?? [], apps = preset?.apps ?? cfg.lockin_apps ?? []
+        let avoid = cfg.block_sites + cfg.distractions.sites
+        if let c = covered, c.site.isEmpty, !isBrowser, !neverCover(c.app) {   // an app that isn't part of this: out of the way
+            NSWorkspace.shared.runningApplications.first { $0.localizedName == c.app }?.hide()
         }
-        if let last = lastOnTask, last.app != app {
-            NSWorkspace.shared.runningApplications.first { $0.localizedName == last.app }?.activate()
-            return
+        appendLog(["type": "back_to_work", "from": covered.map { $0.site.isEmpty ? $0.app : $0.site } ?? app])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.localizedName))
+            // 1. Where you were working: that exact tab if it's still open, else that app.
+            for w in work where running.contains(w.app) {
+                if Detect.browsers[w.app] != nil, !w.url.isEmpty {
+                    if Detect.selectTab(w.app, url: w.url) { return }
+                } else if w.app != app, Detect.focus(w.app) { return }
+            }
+            if isBrowser {
+                // 2. The task rule's own sites, if one's open.
+                for site in sites where Detect.selectTabContaining(app, site) { return }
+                // 3. Any tab in this browser that isn't a distraction, else a fresh one.
+                if Detect.selectSafeTab(app, avoiding: avoid) { return }
+                Detect.openTab(app, url: nil)
+                return
+            }
+            // 4. One of the session's apps.
+            if let next = apps.first(where: { $0 != app && running.contains($0) }) ?? apps.first(where: { $0 != app }) { Detect.focus(next) }
         }
-        if lastOnTask == nil, let p = preset, let target = NSWorkspace.shared.runningApplications.first(where: { r in
-            r.activationPolicy == .regular && anyIn(r.localizedName ?? "", p.apps) != nil && r.localizedName != app }) {
-            target.activate()   // nothing on task yet this session: jump to one of its apps
-            return
-        }
-        if let last = lastOnTask, !last.url.isEmpty, Detect.browsers[app] != nil {
-            Detect.osa("tell application \"\(Detect.escape(app))\" to set URL of active tab of front window to \"\(Detect.escape(last.url))\"")
-            return
-        }
-        if Detect.browsers[app] == "chromium" { Detect.osa("tell application \"\(Detect.escape(app))\" to make new tab at end of tabs of front window") }
     }
 
     // MARK: to-dos
 
     /// Ticking off one of today's sessions moves the ones queued behind it up (`shift`).
-    func setDone(_ id: String, _ done: Bool, shift: Bool = true) {
+    func setDone(_ id: String, _ done: Bool, shift: Bool = true, credit: Bool = true) {
         let freed = done ? slot(of: id) : nil
         var d = TodoDoc.load()
-        if let i = d.items.firstIndex(where: { $0.id == id }) { d.items[i].done = done }
-        if let i = d.tomorrow?.firstIndex(where: { $0.id == id }) { d.tomorrow![i].done = done }
+        d.update(id) { $0.done = done }
         d.save()
-        if let tid = (d.items + (d.tomorrow ?? [])).first(where: { $0.id == id })?.task_id { setListDone(tid, done, plan: false) }
+        let item = d.week.first { $0.todo.id == id }?.todo
+        if let item, item.isHabit { Habits.log(item, done: done); habitHistory = Habits.history() }
+        // Ticked off by hand: its minutes count as worked on its to-do task, so the week planner doesn't plan them again.
+        if credit, let item, let tid = item.task_id, block?.todoId != id {
+            updateListTask(tid) { $0.worked = max(0, ($0.worked ?? 0) + (done ? item.left : -item.left)) }
+        }
+        // A session that finishes a list task finishes the task; a piece of a bigger one (the week planner's) doesn't.
+        if let item, let tid = item.task_id, !done || !(item.isAuto || item.part != nil || item.full != nil) || !d.week.contains(where: { $0.todo.task_id == tid && !$0.todo.isDone }) {
+            setListDone(tid, done, plan: false)
+        }
         reloadTodos()
         if shift, let freed, block?.todoId != id { shiftPlan(from: planAnchor, freed: freed) }
+        if done { checkDayDone() }
     }
     func addSpent(_ id: String, _ minutes: Int) {
         guard minutes > 0 else { return }
@@ -1109,33 +1307,86 @@ final class Engine: ObservableObject {
 
     /// Sends what you typed to the AI planner, which rewrites today's (or tomorrow's) plan; new tasks get their apps here.
     func sendToPlanner(_ text: String, day: PlanDay = .today) {
+        if day.isLater { applyTyped(text, day: day); return }   // the AI plans today and tomorrow; later days are typed
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !planning else { return }
         planning = true; planError = nil
         chat.append(ChatMsg(role: "user", text: t))
         _ = TodoDoc.load()     // roll the day over before the helper reads the file
         let cfg = self.cfg
-        if cfg.ai?.provider == "apple" {      // Apple Intelligence runs in the app; the helper writes the prompt and applies the answer
-            Task.detached(priority: .userInitiated) {
-                var out = ""
-                do {
-                    let p = (try? JSONSerialization.jsonObject(with: Data(runCoach(["prompt", day.rawValue], input: t).utf8))) as? [String: Any]
-                    guard let prompt = p?["prompt"] as? String else { throw AppleAI.failure(p?["error"] as? String ?? "couldn't build the prompt") }
-                    let answer = try await AppleAI.plan(prompt: prompt)
-                    let payload: [String: Any] = ["text": t, "result": (try? JSONSerialization.jsonObject(with: Data(answer.utf8))) ?? [:]]
-                    out = runCoach(["apply", day.rawValue], input: String(data: try JSONSerialization.data(withJSONObject: payload), encoding: .utf8))
-                } catch {
-                    out = String(data: (try? JSONSerialization.data(withJSONObject: ["error": error.localizedDescription])) ?? Data(), encoding: .utf8) ?? ""
-                }
-                let result = out
-                await MainActor.run { self.finishPlanning(result, day: day, cfg: cfg) }
-            }
-            return
-        }
+        if cfg.ai?.provider == "apple" { planWithApple(t, day: day); return }   // edits, applied here (see PlanOps)
         DispatchQueue.global(qos: .userInitiated).async {
             let out = runCoach(["todos", day.rawValue], input: t)
             Task { @MainActor in self.finishPlanning(out, day: day, cfg: cfg) }
         }
+    }
+
+    /// Apple Intelligence: plain edits apply straight away; anything else goes to the on-device model, which answers
+    /// with edits (see PlanOps). lockin applies them and does the timing.
+    func planWithApple(_ text: String, day: PlanDay) {
+        let items = list(day)
+        let open = listTasks.filter { t in !t.isDone && !items.contains { $0.task_id == t.id } }
+        let (_, _, end) = bounds(day)
+        let events = day == .today ? self.events.filter { !$0.allDay } : []
+        let chat = self.chat
+        Task {
+            var ops: [PlanOp], reply = ""
+            if let d = PlanOps.direct(text, items: items) { ops = d }
+            else if PlanOps.isQuestion(text) { ops = [] }
+            else {
+                do {
+                    let prompt = PlanOps.prompt(text, items: items, list: open, events: events, day: day, now: Date(), dayEnd: end, chat: chat)
+                    let r = PlanOps.parse(try await AppleAI.edits(prompt: prompt))
+                    ops = PlanOps.repair(r.ops, text: text, items: items); reply = r.reply
+                } catch {
+                    self.planning = false; self.planError = error.localizedDescription; return
+                }
+            }
+            self.applyEdits(ops, text: text, reply: reply, day: day, list: open)
+        }
+    }
+
+    private func applyEdits(_ ops: [PlanOp], text: String, reply: String, day: PlanDay, list: [ListTask]) {
+        let before = self.list(day)
+        let o = PlanOps.apply(ops, to: before, list: list, text: text)
+        var items = o.items
+        let history = TaskMatch.history()
+        for i in items.indices where items[i].apps == nil {   // new tasks get their apps from their words
+            let m = TaskMatch.apps(for: items[i].task, cfg: cfg, history: history)
+            items[i].apps = m.apps; items[i].block = m.rule ?? ""
+        }
+        for t in items where t.isHabit && before.first(where: { $0.id == t.id })?.isDone != t.isDone { Habits.log(t, done: t.isDone) }
+        if o.retime && !day.isLater {
+            let (now, busy, end) = bounds(day)
+            var from = day == .today ? planAnchor : (Calendar.current.date(bySettingHour: (cfg.active_hours ?? [8, 23])[0], minute: 0, second: 0, of: day.date()) ?? day.date())
+            if let f = o.freeAt, let at = parseHHMM(day == .today ? adjusted(f, day) : f, on: day == .today ? Date() : day.date()) {
+                from = max(from, at)
+                for i in items.indices where !items[i].isDone && items[i].source == nil { items[i].pinned = nil; if (items[i].start ?? "").isEmpty { items[i].start = "00:00" } }
+            }
+            items = TodoDoc.retimed(items, from: from, busy: busy, dayEnd: end, now: now, keep: day == .today ? block?.todoId : nil,
+                                    breakAfter: cfg.breakAfter, pack: true)
+            for i in items.indices where items[i].start == "00:00" { items[i].start = "" }   // didn't fit: any time
+        } else if day.isLater {
+            for i in items.indices { items[i].start = "" }
+        }
+        var d = TodoDoc.load()
+        d.edit(day) { $0 = items }
+        if !o.toTomorrow.isEmpty { d.edit(day == .today ? .tomorrow : PlanDay(day.offset + 1)) { $0 += o.toTomorrow } }
+        let said = reply.isEmpty ? (o.notes.isEmpty ? (PlanOps.isQuestion(text) ? nextUpLine : "Nothing to change") : o.notes.joined(separator: " · ")) : reply
+        if day == .today { d.chat = Array(((d.chat ?? []) + [ChatMsg(role: "user", text: String(text.prefix(500))), ChatMsg(role: "planner", text: said)]).suffix(12)) }
+        d.save(); reloadTodos()
+        planning = false; planError = nil
+        if !o.notes.isEmpty { showPlanNote(o.notes.joined(separator: " · ")) }
+        if !o.fromList.isEmpty { planFromList(o.fromList, day: day) }
+        else if o.prioritize { arrangeDay(day, reorder: true) }
+        else if level(day) != nil { arrangeDay(day, reorder: false) }   // fit to the day's energy, times kept
+        if day == .today { checkDayDone() }
+    }
+
+    /// "Next up: Stats practice at 2:00 PM", for a question about what to do.
+    var nextUpLine: String {
+        guard let n = todos.first(where: { !$0.isDone && !$0.isHabit }) else { return "Nothing's left on today's plan." }
+        return "Next up: \(n.task)" + (clockLabel(n.start).isEmpty ? "" : " at \(clockLabel(n.start))") + "."
     }
 
     /// After the AI planner answers: new tasks get their apps, then the plan reloads (or the error shows).
@@ -1156,7 +1407,7 @@ final class Engine: ObservableObject {
                 let obj = (try? JSONSerialization.jsonObject(with: Data(out.utf8))) as? [String: Any]
                 if let err = obj?["error"] as? String { self.planError = err } else if obj == nil { self.planError = "no answer from the AI" }
                 self.reloadTodos()
-                if self.planError == nil { self.arrangeDay(day, reorder: false) }   // the AI's sessions cut to the day's level
+                if self.planError == nil { self.arrangeDay(day, reorder: false); if day == .today { self.checkDayDone() } }   // the AI's sessions cut to the day's level
             }
         }
     }
@@ -1210,8 +1461,9 @@ final class Engine: ObservableObject {
     }
 
     private func minute() {
-        if today() != lastDay {          // 4am: a fresh day; leftovers to the backlog, tomorrow's plan becomes today's
+        if today() != lastDay {          // 4am: a fresh day; leftovers to the to-do list, tomorrow's plan becomes today's
             lastDay = today(); reloadTodos(); askedEvents = []; promptedTodos = []
+            planWeekIfDue(); habitHistory = Habits.history()
         }
         minuteCount += 1
         if minuteCount % 10 == 0 { refreshEvents() }
@@ -1244,15 +1496,22 @@ final class Engine: ObservableObject {
         guard cfg.auto_start ?? true, block == nil, card == nil, !gateShown, !SetupWindow.needed else { return }
         let t0 = Date()
         guard let t = todos.first(where: { t in
-            guard !t.isDone, let s = parseHHMM(t.start ?? ""), !promptedTodos.contains(t.id + (t.start ?? "")) else { return false }
+            guard !t.isDone, let s = parseHHMM(t.start ?? ""), !promptedTodos.contains(t.id) else { return false }
             let d = t0.timeIntervalSince(s)
             return d >= 0 && d < 120
         }) else { return }
-        promptedTodos.insert(t.id + (t.start ?? ""))
+        promptedTodos.insert(t.id)   // once: the plan sliding it later doesn't ask again (In 10 min does)
         play("Purr", volume: 0.35)
-        show(Card(icon: "lock.fill", tint: "green", title: t.task, subtitle: "Up next · \(t.left) min · \((t.apps ?? []).prefix(3).joined(separator: ", "))",
-                  buttons: [CardButton(label: "In 10 min", action: .snoozeTodo(t.id)), CardButton(label: "Start", action: .startTodo(t.id), primary: true)]),
-             close: 300)
+        let c = Card(icon: "lock.fill", tint: "green", title: t.task, subtitle: "Up next · \(t.left) min. Start it, push it 10 minutes, or say no: ignoring it counts as missed",
+                     buttons: [CardButton(label: "Not today", action: .skipTodo(t.id)), CardButton(label: "In 10 min", action: .snoozeTodo(t.id)),
+                               CardButton(label: "Start", action: .startTodo(t.id), primary: true)])
+        show(c, close: 300)
+        // Left unanswered: it's missed, and that's on the record (the recap, Stats, tomorrow's morning screen).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
+            guard let self, self.card?.id == c.id || self.card == nil, self.block?.todoId != t.id,
+                  self.todos.first(where: { $0.id == t.id }).map({ !$0.isDone }) == true, self.block == nil else { return }
+            self.noteMissed(t, how: "ignored")
+        }
     }
 
     /// A calendar event is starting: ask (never jump in). "Never for this" is remembered by title.

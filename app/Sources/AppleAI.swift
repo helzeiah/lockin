@@ -51,6 +51,32 @@ enum AppleAI {
         throw failure(status.text)
     }
 
+    /// Edits to a day plan (see PlanOps): {"edits": [{action, item, other, task, minutes, time}], "reply": "..."}.
+    static func edits(prompt: String) async throws -> String {
+        #if canImport(FoundationModels)
+        if #available(macOS 26.0, *) {
+            guard status.ok else { throw failure(status.text) }
+            let action = DynamicGenerationSchema(name: "Action", description: "what to do", anyOf: PlanOps.actions)
+            let edit = DynamicGenerationSchema(name: "Edit", properties: [
+                .init(name: "action", schema: action),
+                .init(name: "item", description: "the plan item's name exactly as in the plan; add: the new task in their words; else empty", schema: .init(type: String.self)),
+                .init(name: "other", description: "before/after: the other plan item's name; else empty", schema: .init(type: String.self)),
+                .init(name: "minutes", description: "add/resize: minutes, or 0", schema: .init(type: Int.self)),
+                .init(name: "time", description: "add/move/free: 24h HH:MM, or empty", schema: .init(type: String.self)),
+            ])
+            let root = DynamicGenerationSchema(name: "Edits", properties: [
+                .init(name: "edits", schema: .init(arrayOf: edit)),
+                .init(name: "reply", description: "one short sentence saying what changed", schema: .init(type: String.self)),
+            ])
+            let schema = try GenerationSchema(root: root, dependencies: [])
+            let session = LanguageModelSession(instructions: "You turn what someone says about their day plan into precise edits. Name plan items exactly as the plan writes them.")
+            let answer = try await session.respond(to: prompt, schema: schema, options: GenerationOptions(temperature: 0))
+            return answer.content.jsonString
+        }
+        #endif
+        throw failure(status.text)
+    }
+
     /// Up to 3 questions about a to-do list task, to the same fixed structure.
     static func questions(prompt: String) async throws -> [String] {
         #if canImport(FoundationModels)

@@ -1,7 +1,8 @@
 import Foundation
 
-/// How much you can take on today, asked when you plan the day. It sets how big sessions are: tiny steps on a day
-/// when starting feels impossible, long unbroken blocks on a day you've got room for them.
+/// Your energy today, optional: it reshapes the day. Low: lighter (every session 25 minutes at most, easiest first).
+/// Normal: as planned. High: deep work (a task's pieces join into blocks up to 90 minutes). Stored as small / medium /
+/// large, the names it had before.
 enum Commitment: String, CaseIterable, Codable {
     case small, medium, large
 
@@ -13,14 +14,18 @@ enum Commitment: String, CaseIterable, Codable {
         case .large: return 60...90
         }
     }
-    var title: String { rawValue.capitalized }
+    var title: String {
+        switch self { case .small: return "Low"; case .medium: return "Normal"; case .large: return "High" }
+    }
     var blurb: String {
         switch self {
-        case .small: return "Tiny 5–10 min steps"
-        case .medium: return "25–45 min sessions"
-        case .large: return "60–90 min deep blocks"
+        case .small: return "Lighter day: sessions 25 min max, easiest first"
+        case .medium: return "Sessions as planned"
+        case .large: return "Deep work: blocks up to 90 min"
         }
     }
+    /// The longest session on a low-energy day.
+    static let lowCap = 25
 
     /// A task's steps (the AI's breakdown) made into sessions for this level, `total` minutes in all: one after
     /// another, as many as fit under the top of the range together, each named by its first step ("…" when it holds
@@ -38,7 +43,15 @@ enum Commitment: String, CaseIterable, Codable {
                 out += pieces(m).map { (s.task, $0, 1) }   // a step too long for the level is cut too
             }
         }
-        return out.map { ($0.count > 1 ? $0.task + " …" : $0.task, max(5, Int((Double($0.minutes) / 5).rounded()) * 5)) }
+        // Rounded to 5 minutes, with the rounding carried along so the pieces still add up to the task's length.
+        var carry = 0.0, result: [(task: String, minutes: Int)] = []
+        for p in out {
+            let want = Double(p.minutes) + carry
+            let m = max(5, Int((want / 5).rounded()) * 5)
+            carry = want - Double(m)
+            result.append((p.count > 1 ? p.task + " …" : p.task, m))
+        }
+        return result
     }
 
     /// A task this long cut into sessions: as few as fit under the top of the range, as even as possible, in
@@ -49,7 +62,12 @@ enum Commitment: String, CaseIterable, Codable {
         let each = max(5, Int((Double(minutes) / Double(n) / 5).rounded()) * 5)
         var out = Array(repeating: min(each, range.upperBound), count: n - 1)
         let rest = minutes - out.reduce(0, +)
-        if rest > range.upperBound { out += pieces(rest) } else if rest > 0 { out.append(rest) }
+        if rest > range.upperBound { out += pieces(rest) }
+        else if rest >= 5 { out.append(rest) }
+        else if rest > 0, !out.isEmpty {   // no 1-minute sessions: a sliver joins a piece with room, else makes a 5
+            if let i = out.indices.reversed().first(where: { out[$0] + rest <= range.upperBound }) { out[i] += rest }
+            else { out[out.count - 1] -= 5 - rest; out.append(5) }
+        }
         return out
     }
 }
@@ -83,9 +101,29 @@ extension TodoDoc {
         }
     }
 
-    /// Today's open sessions re-cut for a new level: pieces of one task you haven't started are joined back up, then
-    /// everything's cut for the level. Finished and started pieces stay as they are; repeats and calendar sessions
-    /// aren't touched.
+    /// A day's open sessions fitted to your energy (see Commitment). Low shortens each one to 25 minutes (remembering
+    /// its full length, so a different level gives it back); high cuts anything over 90 minutes into blocks; normal
+    /// leaves them. Finished, started, running, repeating and calendar sessions aren't touched.
+    static func fit(_ items: [Todo], _ level: Commitment?, keep: String? = nil) -> [Todo] {
+        func loose(_ t: Todo) -> Bool { !t.isDone && (t.spent ?? 0) == 0 && t.source == nil && t.id != keep }
+        return items.flatMap { t -> [Todo] in
+            guard loose(t) else { return [t] }
+            var x = t
+            if level != .small, let full = x.full { x.minutes = full; x.full = nil }   // a low day's cut, given back
+            switch level {
+            case .small?:
+                if x.minutes > Commitment.lowCap { x.full = x.full ?? x.minutes; x.minutes = Commitment.lowCap }
+                return [x]
+            case .large?:
+                return x.part == nil && x.minutes > Commitment.large.range.upperBound ? cut(x, .large) : [x]
+            default:
+                return [x]
+            }
+        }
+    }
+
+    /// Today's open sessions for a new level: pieces of one task you haven't started are joined back up, then the day
+    /// is fitted to the level (see fit). Finished and started pieces stay as they are.
     static func recut(_ items: [Todo], _ level: Commitment, keep: String? = nil) -> [Todo] {
         var out: [Todo] = [], joined: [String: Int] = [:]
         for t in items {
@@ -99,22 +137,21 @@ extension TodoDoc {
             if let g = t.group { w.task = t.wholeTask; w.group = nil; w.whole = nil; w.part = nil; w.parts = nil; joined[g] = out.count }
             out.append(w)
         }
-        return out.flatMap { t in
-            (!t.isDone && (t.spent ?? 0) == 0 && t.source == nil && t.id != keep && t.part == nil) ? cut(t, level) : [t]
-        }
+        return fit(out, level, keep: keep)
     }
 
     /// Hardest work first while you're fresh: open sessions ordered by how time-sensitive they are (overdue or due
     /// today, then tomorrow, then the rest), then how hard, then how long. Pieces of one task stay in order.
     /// `daysLeft` is when a session's to-do list task is due.
-    static func prioritized(_ items: [Todo], daysLeft: (Todo) -> Int?) -> [Todo] {
+    static func prioritized(_ items: [Todo], easyFirst: Bool = false, daysLeft: (Todo) -> Int?) -> [Todo] {
         func urgency(_ t: Todo) -> Int { daysLeft(t).map { $0 <= 0 ? 0 : $0 == 1 ? 1 : 2 } ?? 2 }
         // A task's pieces sort by the whole task: its total length and its first piece's place.
         var total: [String: Int] = [:]
         for t in items { if let g = t.group { total[g, default: 0] += t.minutes } }
         func key(_ t: Todo) -> (Int, Int, Int) {
             let length = t.group.flatMap { total[$0] } ?? t.minutes
-            return (urgency(t), -(t.effort ?? Todo.weight(length)), -length)
+            let effort = t.effort ?? Todo.weight(length)
+            return easyFirst ? (urgency(t), effort, length) : (urgency(t), -effort, -length)   // low energy: momentum first
         }
         let indexed = items.enumerated().map { ($0.offset, $0.element) }
         return indexed.sorted { a, b in

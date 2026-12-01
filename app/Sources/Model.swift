@@ -87,6 +87,8 @@ struct Routine: Codable, Identifiable, Hashable {
     var start: String              // "HH:MM"
     var days: [Int]
     var apps: [String]? = nil
+    var habit: Bool? = nil         // a daily habit (typing practice, Spanish): checked off each day, with its own streak
+    var isHabit: Bool { habit ?? false }
 
     var daysLabel: String {
         let d = Set(days)
@@ -134,6 +136,10 @@ struct Config: Codable {
     var calendar_ignore: [String]? = []  // event titles never asked about
     var day_end: String? = "23:30"       // planned sessions that don't fit before this lose their time
     var routines: [Routine]? = []
+    var earn_until: String? = "plan"     // free time unlocks when "plan" (today's plan done + goal) or "goal" (goal only)
+    var ask_day_shape: Bool? = true      // the morning screen asks about breaks and a finish time (off: never asks)
+    var week_hours: Double? = 4          // the most deadline work the week planner puts on one day (hours)
+    var week_plan: Bool? = true          // re-plan the week from your deadlines each morning and when they change
 
     var aiOn: Bool { !["", "none"].contains(ai?.provider ?? "none") }
     /// Breaks scale with the session: its length ÷ this, or 0 for a fixed length. Configs from before this setting
@@ -180,9 +186,15 @@ struct Todo: Codable, Identifiable, Hashable {
     var whole: String? = nil
     var part: Int? = nil
     var parts: Int? = nil
+    var missed: Int? = nil           // times its reminder went unanswered or got "Not today"
+    var full: Int? = nil             // its length before a low-energy day shortened it
+    var auto: Bool? = nil            // put there by the week planner from a deadline; planning the week again replaces it
     var isDone: Bool { done ?? false }
+    var isAuto: Bool { auto ?? false }
+    /// A daily habit (see Routine.habit): shown in the habits row, not on the timeline.
+    var isHabit: Bool { source == "habit" }
     var left: Int { max(1, minutes - (spent ?? 0)) }
-    var isRoutine: Bool { source == "routine" }
+    var isRoutine: Bool { source == "routine" || source == "habit" }
 
     static func newId() -> String { String(UUID().uuidString.prefix(8)).lowercased() }
 
@@ -215,6 +227,9 @@ struct Todo: Codable, Identifiable, Hashable {
         whole = try? c.decodeIfPresent(String.self, forKey: .whole)
         part = try? c.decodeIfPresent(Int.self, forKey: .part)
         parts = try? c.decodeIfPresent(Int.self, forKey: .parts)
+        auto = try? c.decodeIfPresent(Bool.self, forKey: .auto)
+        missed = try? c.decodeIfPresent(Int.self, forKey: .missed)
+        full = try? c.decodeIfPresent(Int.self, forKey: .full)
     }
 }
 
@@ -246,7 +261,32 @@ struct DayShape: Codable, Hashable {
     }
 }
 
-enum PlanDay: String, CaseIterable { case today, tomorrow }
+/// A day you can plan: today, tomorrow, or later this week (up to 6 days out). Today and tomorrow get timed and cut to
+/// the day's level; later days hold sessions until they come up, and the week planner fills them from your deadlines.
+struct PlanDay: Hashable, Identifiable {
+    let offset: Int
+    init(_ offset: Int) { self.offset = min(max(offset, 0), PlanDay.span - 1) }
+    static let span = 7
+    static let today = PlanDay(0), tomorrow = PlanDay(1)
+    static var week: [PlanDay] { (0..<span).map(PlanDay.init) }
+    var id: Int { offset }
+    var isLater: Bool { offset >= 2 }
+    /// The plan day's date (midnight), counted from the 4am day boundary.
+    func date(_ now: Date = Date()) -> Date { Calendar.current.date(byAdding: .day, value: offset, to: Stats.day(of: now)) ?? now }
+    func key(_ now: Date = Date()) -> String { DateFormatter.ymd.string(from: date(now)) }
+    /// "today" / "tomorrow" / "yyyy-MM-dd": for the log and the helper script.
+    var rawValue: String { offset == 0 ? "today" : offset == 1 ? "tomorrow" : key() }
+    /// "Today", "Tomorrow", "Thursday".
+    var name: String { offset == 0 ? "Today" : offset == 1 ? "Tomorrow" : date().formatted(.dateTime.weekday(.wide)) }
+    /// "today", "tomorrow", "Thursday", for the middle of a sentence.
+    var phrase: String { offset <= 1 ? name.lowercased() : name }
+    /// The plan day a date falls on, if it's this week.
+    static func of(_ d: Date, now: Date = Date()) -> PlanDay? {
+        guard let n = Calendar.current.dateComponents([.day], from: Stats.day(of: now), to: Calendar.current.startOfDay(for: d)).day,
+              (0..<span).contains(n) else { return nil }
+        return PlanDay(n)
+    }
+}
 
 struct TodoDoc: Codable {
     var date: String? = ""
@@ -258,6 +298,7 @@ struct TodoDoc: Codable {
     var tomorrow_shape: DayShape? = nil
     var level: Commitment? = nil          // how much you can commit to today; nil = you didn't say (sessions stay as planned)
     var tomorrow_level: Commitment? = nil
+    var later: [String: [Todo]]? = nil    // days after tomorrow, by "yyyy-MM-dd" (up to 6 days out)
 
     init(date: String? = "", items: [Todo] = [], chat: [ChatMsg]? = [], backlog: [Todo]? = [], tomorrow: [Todo]? = []) {
         self.date = date; self.items = items; self.chat = chat; self.backlog = backlog; self.tomorrow = tomorrow
@@ -273,12 +314,14 @@ struct TodoDoc: Codable {
         tomorrow_shape = try? c.decodeIfPresent(DayShape.self, forKey: .tomorrow_shape)
         level = try? c.decodeIfPresent(Commitment.self, forKey: .level)
         tomorrow_level = try? c.decodeIfPresent(Commitment.self, forKey: .tomorrow_level)
+        later = try? c.decodeIfPresent([String: [Todo]].self, forKey: .later)
     }
 
     static func load() -> TodoDoc {
         let data = try? Data(contentsOf: Paths.todos)
         if let data, var doc = try? JSONDecoder().decode(TodoDoc.self, from: data) {
             if doc.date != today(), doc.rollover(routines: Config.load()?.routines ?? []) { doc.save() }
+            if !(doc.backlog ?? []).isEmpty { TaskList.adopt(doc.backlog ?? []); doc.backlog = []; doc.save() }
             return doc
         }
         // Unreadable (not missing): keep a copy rather than lose it, then start fresh.
@@ -289,8 +332,8 @@ struct TodoDoc: Codable {
         return doc
     }
 
-    /// New day: unfinished to-dos move to the backlog (shown in the planner, never nudged about), tomorrow's plan
-    /// becomes today's, and today's repeating sessions are added.
+    /// New day: unfinished sessions go to your to-do list (via `backlog`, which TodoDoc.load empties into it), tomorrow's plan
+    /// becomes today's, the next later day becomes tomorrow, and today's repeating sessions are added.
     mutating func rollover(routines: [Routine], now: Date = Date()) -> Bool {
         let t = today(now)
         guard let d = date, !d.isEmpty else { date = t; addRoutines(routines, now: now); return true }
@@ -299,18 +342,25 @@ struct TodoDoc: Codable {
         // Plans for a day that already went by (away for a few days) land in the backlog too.
         let nextDay = DateFormatter.ymd.date(from: d).flatMap { Calendar.current.date(byAdding: .day, value: 1, to: $0) }
         let tomorrowIsToday = nextDay.map { DateFormatter.ymd.string(from: $0) == t } ?? false
-        // To-do list tasks aren't leftovers: they're still on the list.
-        let leftovers = (items.filter { !$0.isDone && $0.source == nil } + (tomorrowIsToday ? [] : (tomorrow ?? []))).filter { $0.task_id == nil }
+        var laterDays = later ?? [:]
+        let stale = laterDays.filter { $0.key < t }.flatMap(\.value)
+        // To-do list tasks aren't leftovers: they're still on the list (the week planner places them again).
+        let leftovers = (items.filter { !$0.isDone && $0.source == nil } + (tomorrowIsToday ? [] : (tomorrow ?? [])) + stale.filter { !$0.isDone })
+            .filter { $0.task_id == nil }
         for var item in leftovers {
             item.start = ""; item.why = ""; item.from = d
             back[item.task.lowercased()] = item
         }
         let cutoff = DateFormatter.ymd.string(from: Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now)
         backlog = back.values.filter { ($0.from ?? t) >= cutoff }.sorted { ($0.from ?? "") > ($1.from ?? "") }
-        items = tomorrowIsToday ? (tomorrow ?? []) : []
+        items = tomorrowIsToday ? (tomorrow ?? []) : (laterDays[t] ?? [])
         shape = tomorrowIsToday ? tomorrow_shape : nil
         level = tomorrowIsToday ? tomorrow_level : nil
-        tomorrow = []; tomorrow_shape = nil; tomorrow_level = nil; chat = []; date = t
+        let next = DateFormatter.ymd.string(from: Calendar.current.date(byAdding: .day, value: 1, to: Stats.day(of: now)) ?? now)
+        tomorrow = laterDays[next] ?? []
+        laterDays = laterDays.filter { $0.key > next }
+        later = laterDays.isEmpty ? nil : laterDays
+        tomorrow_shape = nil; tomorrow_level = nil; chat = []; date = t
         addRoutines(routines, now: now)
         sortItems()
         return true
@@ -320,7 +370,8 @@ struct TodoDoc: Codable {
     mutating func addRoutines(_ routines: [Routine], now: Date = Date()) {
         let weekday = Calendar.current.component(.weekday, from: Stats.day(of: now))
         for r in routines where r.days.contains(weekday) && !items.contains(where: { $0.ref == r.id }) {
-            items.append(Todo(id: Todo.newId(), task: r.task, minutes: r.minutes, start: r.start, apps: r.apps, source: "routine", ref: r.id))
+            items.append(Todo(id: Todo.newId(), task: r.task, minutes: r.minutes, start: r.start, apps: r.apps,
+                              source: r.isHabit ? "habit" : "routine", ref: r.id))
         }
         sortItems()
     }
@@ -334,13 +385,33 @@ struct TodoDoc: Codable {
         func key(_ t: Todo) -> (Int, String) { !(t.start ?? "").isEmpty ? (1, t.start ?? "") : (t.isDone ? 0 : 2, "") }
         return list.enumerated().sorted { a, b in key(a.element) != key(b.element) ? key(a.element) < key(b.element) : a.offset < b.offset }.map(\.element)
     }
-    func list(_ day: PlanDay) -> [Todo] { day == .today ? items : (tomorrow ?? []) }
-    func shape(_ day: PlanDay) -> DayShape? { day == .today ? shape : tomorrow_shape }
-    func level(_ day: PlanDay) -> Commitment? { day == .today ? level : tomorrow_level }
+    func list(_ day: PlanDay) -> [Todo] {
+        switch day.offset { case 0: return items; case 1: return tomorrow ?? []; default: return later?[day.key()] ?? [] }
+    }
+    func shape(_ day: PlanDay) -> DayShape? { day == .today ? shape : day == .tomorrow ? tomorrow_shape : nil }
+    func level(_ day: PlanDay) -> Commitment? { day == .today ? level : day == .tomorrow ? tomorrow_level : nil }
     mutating func edit(_ day: PlanDay, _ change: (inout [Todo]) -> Void) {
-        if day == .today { change(&items) } else { var t = tomorrow ?? []; change(&t); tomorrow = t }
+        switch day.offset {
+        case 0: change(&items)
+        case 1: var t = tomorrow ?? []; change(&t); tomorrow = t
+        default:
+            var all = later ?? [:], t = all[day.key()] ?? []
+            change(&t)
+            all[day.key()] = t.isEmpty ? nil : TodoDoc.sorted(t)
+            later = all.isEmpty ? nil : all
+        }
         sortItems()
     }
+    /// Every planned session this week, with its day.
+    var week: [(day: PlanDay, todo: Todo)] { PlanDay.week.flatMap { d in list(d).map { (d, $0) } } }
+    /// Finds a session on any day this week.
+    func day(of id: String) -> PlanDay? { PlanDay.week.first { list($0).contains { $0.id == id } } }
+    /// Changes one session wherever it is this week.
+    mutating func update(_ id: String, _ change: (inout Todo) -> Void) {
+        guard let d = day(of: id) else { return }
+        edit(d) { list in if let i = list.firstIndex(where: { $0.id == id }) { change(&list[i]) } }
+    }
+    mutating func remove(_ id: String) { for d in PlanDay.week { edit(d) { $0.removeAll { $0.id == id } } } }
 
     /// The plan follows the day: today's open sessions re-timed in order, none before `from` (rounded up to 5 minutes),
     /// with a break after each (`breakAfter` its minutes) and around `busy` (calendar events). Repeats, calendar sessions and times you
@@ -362,7 +433,7 @@ struct TodoDoc: Codable {
         // Pieces of a cut-up task are timed even before they have a time (right after the piece before them); other
         // untimed to-dos stay "any time".
         var queue = items.indices.filter { !items[$0].isDone && items[$0].id != keep && !fixed(items[$0])
-                                           && (at(items[$0]) != nil || items[$0].part != nil) }
+                                           && (at(items[$0]) != nil || items[$0].part != nil || items[$0].isAuto) }
         if let last, let i = queue.firstIndex(where: { items[$0].id == last }) { queue.append(queue.remove(at: i)) }
         var out = items, cursor = roundUp(from), pull = freed
         for i in queue {
@@ -408,6 +479,9 @@ struct ActiveBlock: Codable {
     var idleSeconds: Double? = nil      // here, but nothing happening
     var pausedAt: Double? = nil         // paused since then: the timer, covers and drift checks stop
     var pausedSeconds: Double? = nil    // time spent paused before, which isn't time locked in
+    var offline: Bool? = nil            // working off the Mac counts this session (paper, a book): away isn't drifting
+    var breakEnds: Double? = nil        // on a mid-session break until then (paused); the session comes back after it
+    var used: [String: Double]? = nil   // active seconds in each app (on task or neutral): what the task really needs
     /// Minutes that count: active, plus away time on offline-ok tasks.
     var countedMinutes: Int { Int((((activeSeconds ?? 0) + (offlineSeconds ?? 0)) / 60).rounded()) }
     var tracked: Bool { activeSeconds != nil || offlineSeconds != nil || idleSeconds != nil }
@@ -420,7 +494,7 @@ struct ActiveBlock: Codable {
 
 /// The plan day as "yyyy-MM-dd". A day runs 4am to 4am, the same as Stats, so a late night belongs to the day before.
 func today(_ now: Date = Date()) -> String { DateFormatter.ymd.string(from: Stats.day(of: now)) }
-func tomorrowDate(_ now: Date = Date()) -> Date { Calendar.current.date(byAdding: .day, value: 1, to: Stats.day(of: now)) ?? now }
+func tomorrowDate(_ now: Date = Date()) -> Date { PlanDay.tomorrow.date(now) }
 
 func logTimestamp(_ d: Date = Date()) -> String {
     let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"; f.locale = Locale(identifier: "en_US_POSIX")
@@ -467,7 +541,7 @@ func runCoach(_ args: [String], input: String? = nil) -> String {
                "HOME": home, "USER": user, "LOGNAME": user, "LANG": "en_US.UTF-8", "TERM": "xterm",
                "FOCUS_DATA": Paths.dir.path, "FOCUS_CALEVENTS": Paths.calevents.path, "FOCUS_TODAY": today(),
                "PYTHONDONTWRITEBYTECODE": "1"]   // never write __pycache__ into the signed app bundle
-    if ["todos", "test", "questions", "breakdown", "tiny"].contains(args.first ?? ""), let key = Keychain.get() { env["FOCUS_AI_KEY"] = key }  // only calls that reach the AI
+    if ["todos", "test", "breakdown", "tiny"].contains(args.first ?? ""), let key = Keychain.get() { env["FOCUS_AI_KEY"] = key }  // only calls that reach the AI
     p.environment = env
     let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
     let inp = Pipe(); p.standardInput = inp

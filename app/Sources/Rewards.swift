@@ -2,9 +2,11 @@ import SwiftUI
 
 // Levels, badges and skins, all worked out from log.jsonl, so there's nothing extra to store or sync.
 //   XP only counts real work: 1 per active minute (on task, typing, clicking or scrolling), half for away time on
-//   offline-ok tasks, +10 for a finished session that was mostly active, +25 for each day real work hit the goal.
+//   offline-ok tasks, paid only for a finished session that was mostly active (+10 on top); +25 for each day real
+//   work hit the goal, +5 for each daily habit done, +25 when a day's whole plan gets done. A session ended early, or
+//   one you sat through idle, earns no XP; its minutes still count in Stats.
 //   Sessions must carry a valid signature (Integrity), so hand-edited log lines earn nothing.
-//   Levels get steeper as you go (level L starts at 50·L·(L−1) XP). Skins unlock by level.
+//   Levels get steeper as you go (level L starts at 40·L·(L−1) XP: a good day of work is about 250). Skins unlock by level.
 
 struct Badge: Identifiable, Hashable {
     let id: String
@@ -46,9 +48,10 @@ struct Skin: Identifiable, Hashable {
         guard let s = all.first(where: { $0.id == id }), s.level <= level else { return all[0] }
         return s
     }
+    /// Puts a skin on everywhere at once: every lockin view is keyed to the skin, so it redraws, cross-fading.
     @MainActor static func equip(_ id: String) {
         UserDefaults.standard.set(id, forKey: "skin")
-        Engine.shared.objectWillChange.send()
+        withAnimation(.easeInOut(duration: 0.45)) { Engine.shared.skinId = Skin.current.id }
     }
     static func noteLevel(_ level: Int) { UserDefaults.standard.set(level, forKey: "rewardLevel") }
 }
@@ -65,7 +68,7 @@ struct Rewards {
     var xp = 0
     var badges: [Badge] = []
 
-    static func levelStart(_ level: Int) -> Int { 50 * level * (level - 1) }
+    static func levelStart(_ level: Int) -> Int { 40 * level * (level - 1) }
     static func level(of xp: Int) -> Int { var l = 1; while xp >= levelStart(l + 1) { l += 1 }; return l }
     var level: Int { Rewards.level(of: xp) }
     var intoLevel: Int { xp - Rewards.levelStart(level) }
@@ -92,6 +95,8 @@ struct Rewards {
         var earned: [String: Date] = [:]
         func earn(_ id: String, _ at: Date) { if earned[id] == nil { earned[id] = at } }
         var gateDays: [Date: Bool] = [:]       // day -> passed without skipping
+        var habits: [String: Bool] = [:]       // "ref|day" -> done
+        var planDays = Set<String>()           // days the whole plan got done
         let text = (try? String(contentsOf: Paths.log, encoding: .utf8)) ?? ""
         for line in text.split(separator: "\n") {
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
@@ -104,7 +109,7 @@ struct Rewards {
                 let m = active + offline / 2                   // what this session proved
                 let planned = obj["planned_min"] as? Int ?? m
                 let done = obj["completed"] as? Bool == true && m >= max(5, planned / 2)
-                r.xp += m + (done ? 10 : 0)
+                r.xp += done ? m + 10 : 0                      // XP only lands when a session is finished; ending early pays nothing
                 totalMin += m
                 let before = dayMinutes[day, default: 0]
                 dayMinutes[day] = before + m
@@ -124,11 +129,19 @@ struct Rewards {
                 if totalMin >= 6000 { earn("hours100", ts) }
                 if dayMinutes[day, default: 0] >= 240 { earn("bigday", ts) }
             case "perfect_day": earn("perfect", ts)
+            case "habit":   // +5 for each habit done on a day (the day's last word counts)
+                guard Integrity.valid(obj), let ref = obj["ref"] as? String, let d = obj["day"] as? String,
+                      obj["task"] as? String == "habit:\(ref):\(d):\(obj["done"] as? Bool ?? false)" else { break }
+                habits[ref + "|" + d] = obj["done"] as? Bool ?? false
+            case "plan_done":   // +25 the first time a day's whole plan is done
+                guard Integrity.valid(obj), let d = obj["day"] as? String, obj["task"] as? String == "plan_done:\(d)" else { break }
+                planDays.insert(d)
             case "gate_passed": if gateDays[day] == nil { gateDays[day] = true }
             case "gate_skipped": gateDays[day] = false
             default: break
             }
         }
+        r.xp += 5 * habits.values.filter { $0 }.count + 25 * planDays.count
         // Streak badges: days in a row that hit the goal.
         let cal = Calendar.current
         var run = 0, prev: Date?

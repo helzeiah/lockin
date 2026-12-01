@@ -17,7 +17,7 @@ struct TasksView: View {
     private var finished: [ListTask] { e.listTasks.filter(\.isDone).sorted { ($0.done ?? "") > ($1.done ?? "") } }
     /// The next task with questions waiting: the newest first, so what you just added gets asked about right away.
     private var asking: ListTask? {
-        e.listTasks.filter { !$0.isDone && ($0.needsAnswers || (e.cfg.aiOn && $0.ai_questions == nil && !($0.skipped ?? false))) }
+        e.listTasks.filter { !$0.isDone && $0.needsAnswers }
             .max { ($0.created ?? "", -(e.listTasks.firstIndex(of: $0) ?? 0)) < ($1.created ?? "", -(e.listTasks.firstIndex(of: $1) ?? 0)) }
     }
 
@@ -66,7 +66,7 @@ struct TasksView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 10) {
                 Image(systemName: "plus.circle.fill").font(.system(size: 16)).foregroundStyle(Theme.accent)
-                TextField("Add a task: sell fridge due fri 30m", text: $text, axis: .vertical)
+                TextField("Add a task: physics midterm due thu 5h, essay due wed 9am 2h", text: $text, axis: .vertical)
                     .textFieldStyle(.plain).font(.system(size: 14)).lineLimit(1...6)
                     .focused($addFocused).onSubmit(add)
                 Picker("", selection: $effort) {
@@ -77,7 +77,7 @@ struct TasksView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06)))
-            Text("\"due fri\", \"by 12/5\", \"30m\", a leading * (star) and \"hard\" or \"easy\" at the end work. Paste a list to add one task per line.")
+            Text("\"due fri\", \"due wed 9am\", \"by 12/5\", \"4h\", a leading * (star) and \"hard\" or \"easy\" at the end work. Tasks with a due date get spread over your week. Paste a list to add one per line.")
                 .font(.system(size: 11)).foregroundStyle(.tertiary).padding(.leading, 4)
         }
     }
@@ -144,6 +144,8 @@ struct ListTaskRow: View {
     @Binding var editingId: String?
     private var hover: Bool { hoverId == t.id }
     private var onToday: Bool { e.todos.contains { $0.task_id == t.id && !$0.isDone } }
+    /// The days this week it's planned on, for the chip: "Today, Wed, Thu".
+    private var plannedDays: [PlanDay] { PlanDay.week.filter { d in e.list(d).contains { $0.task_id == t.id && !$0.isDone } } }
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
@@ -171,11 +173,16 @@ struct ListTaskRow: View {
                 }
                 if !t.isDone, chips {
                     HStack(spacing: 6) {
-                        if !t.dueLabel().isEmpty { chip(t.dueLabel(), icon: "clock", tint: dueTint) }
+                        if !t.dueLabel().isEmpty { chip(t.dueLabel() + (t.due_at.map { " " + clockLabel($0) } ?? ""), icon: t.isExam ? "graduationcap" : "clock", tint: dueTint) }
                         chip((t.minutes == nil || t.estimated == true ? "~" : "") + fmtMinutes(t.length), icon: "hourglass", tint: .secondary)
                             .help(t.minutes == nil || t.estimated == true ? "Estimated generously. Click the task to set it yourself" : "How long it takes")
                         effortChip
-                        if onToday { chip("On today's plan", icon: "sun.max", tint: Theme.accent) }
+                        if let w = t.worked, w > 0 { chip("\(fmtMinutes(w)) done", icon: "checkmark", tint: Theme.accent) }
+                        if !plannedDays.isEmpty {
+                            chip(plannedDays.prefix(4).map { $0 == .today ? "Today" : $0.date().formatted(.dateTime.weekday(.abbreviated)) }.joined(separator: ", ")
+                                 + (plannedDays.count > 4 ? " +\(plannedDays.count - 4)" : ""), icon: "calendar", tint: Theme.accent)
+                                .help("Planned this week")
+                        }
                     }
                 }
             }
@@ -321,20 +328,17 @@ struct ListTaskEditor: View {
     }
 }
 
-/// lockin's questions about a task, one at a time: when it's due, then (with the AI planner on) a few questions about
-/// that task in particular. Every one can be skipped. Its length and first step aren't asked: they're estimated.
+/// lockin's one question about a new task: when it's due (that's what the week planner needs). It can be skipped.
+/// Its length and first step aren't asked: they're estimated.
 struct TaskQuestionsCard: View {
     @EnvironmentObject var e: Engine
     let t: ListTask
     let waiting: Int
     let onHide: () -> Void
-    @State private var answer = ""
     @State private var picking = false
     @State private var pick = Date()
-    @FocusState private var answerFocused: Bool
 
     private var basic: ListTask.Question? { t.openQuestions.first }
-    private var aiQuestion: String? { t.ai_questions?.first }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -350,11 +354,6 @@ struct TaskQuestionsCard: View {
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.accent.opacity(0.08)))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.accent.opacity(0.25)))
-        .onChange(of: t.id) { _, _ in answer = "" }
-        .task(id: "\(t.id)-\(basic?.rawValue ?? "")-\(t.ai_questions == nil)") {
-            // The basics are answered: let the AI ask about this task in particular.
-            if basic == nil, t.ai_questions == nil, e.cfg.aiOn { e.askAI(about: t.id) }
-        }
     }
 
     @ViewBuilder private var content: some View {
@@ -376,38 +375,16 @@ struct TaskQuestionsCard: View {
                 Button("No due date") { e.updateListTask(t.id) { $0.due = "" } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
             }
         case nil:
-            if let q = aiQuestion {
-                question(q)
-                answerField("Your answer") { a in e.answerAI(t.id, question: q, answer: a) }
-            } else if e.askingAI == t.id {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Thinking of questions about this task…").font(.system(size: 12.5)).foregroundStyle(.secondary) }
-            } else {
-                Text("That's everything for this one.").font(.system(size: 12.5)).foregroundStyle(.secondary)
-            }
+            Text("That's everything for this one.").font(.system(size: 12.5)).foregroundStyle(.secondary)
         }
-        if basic != nil || aiQuestion != nil {
-            Button("Stop asking about this one") { e.updateListTask(t.id) { $0.skipped = true; $0.ai_questions = [] } }
+        if basic != nil {
+            Button("Stop asking about this one") { e.updateListTask(t.id) { $0.skipped = true } }
                 .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.tertiary)
         }
     }
 
     private func question(_ q: String) -> some View {
         Text(q).font(.system(size: 14.5, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// A text answer with Save and Skip (an empty answer is a skip).
-    private func answerField(_ placeholder: String, save: @escaping (String) -> Void) -> some View {
-        HStack(spacing: 8) {
-            TextField(placeholder, text: $answer).textFieldStyle(.plain).font(.system(size: 13))
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
-                .focused($answerFocused)
-                .onSubmit { save(answer.trimmingCharacters(in: .whitespacesAndNewlines)); answer = "" }
-            Button("Skip") { save(""); answer = "" }.buttonStyle(SecondaryButtonStyle())
-            Button("Save") { save(answer.trimmingCharacters(in: .whitespacesAndNewlines)); answer = "" }
-                .buttonStyle(PrimaryButtonStyle()).disabled(answer.trimmingCharacters(in: .whitespaces).isEmpty)
-        }
-        .onAppear { answerFocused = true }
     }
 
     private func setDue(_ d: Date?) {

@@ -18,11 +18,32 @@ struct ListTask: Codable, Identifiable, Hashable {
     var done: String? = nil          // the day you finished it
     var created: String? = nil       // the day you added it
     var qa: [QA]? = []               // your answers to the AI's questions about it
-    var ai_questions: [String]? = nil   // the AI's questions still waiting for an answer
     var skipped: Bool? = nil         // "Stop asking" about this one
     var effort: Int? = nil           // how hard it is to get into: 1 easy, 2 medium, 3 hard; nil = judged by length
+    var due_at: String? = nil        // "HH:MM" on the due date, if it has a time ("due wed 9am")
+    var worked: Int? = nil           // minutes of sessions on it so far (they count down what's left to plan)
 
     var isDone: Bool { done != nil }
+    /// What's still left to do, by its length less the minutes already worked on it.
+    var remaining: Int { max(0, length - (worked ?? 0)) }
+    /// A test or exam happens on its due date, so the work on it has to be done the day before.
+    var isExam: Bool {
+        title.lowercased().range(of: #"\b(exam|test|quiz|midterm|final|interview)s?\b"#, options: .regularExpression) != nil
+    }
+    /// The last day there's time to work on it: its due date, or the day before for a test or a morning deadline.
+    var lastWorkDay: Date? {
+        guard let d = dueDate else { return nil }
+        let morning = due_at.flatMap { parseHHMM($0, on: d) }.map { Calendar.current.component(.hour, from: $0) < 12 } ?? false
+        return isExam || morning ? Calendar.current.date(byAdding: .day, value: -1, to: d) : d
+    }
+    /// "Exam Mon", "Due Wed 9 AM", "Due today": why it's on a day's plan.
+    func deadlineNote(from now: Date = Date()) -> String {
+        guard let d = dueDate else { return "" }
+        let n = daysLeft(from: now) ?? 0
+        let day = n == 0 ? "today" : n == 1 ? "tomorrow" : n < 7 ? d.formatted(.dateTime.weekday(.abbreviated)) : d.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day())
+        let time = due_at.map { " " + clockLabel($0) } ?? ""
+        return (isExam ? (title.lowercased().contains("interview") ? "Interview " : "Exam ") : "Due ") + day + time
+    }
     /// How long to plan for it: its length, else a generous guess from its words (see Estimate).
     var length: Int { minutes ?? Estimate.minutes(title, notes: notes ?? "") }
     static let effortNames = [1: "Easy", 2: "Medium", 3: "Hard"]
@@ -54,7 +75,7 @@ struct ListTask: Codable, Identifiable, Hashable {
         guard !(skipped ?? false), !isDone else { return [] }
         return due == nil ? [.due] : []
     }
-    var needsAnswers: Bool { !openQuestions.isEmpty || !(ai_questions ?? []).isEmpty }
+    var needsAnswers: Bool { !openQuestions.isEmpty }
 
     /// What the planner and the AI see about it beyond its title: notes, first step, answers.
     var details: String {
@@ -82,6 +103,21 @@ struct TaskListDoc: Codable {
 }
 
 enum TaskList {
+    /// Sessions left unfinished on a day that went by join the to-do list (once per title), so there's one place for
+    /// everything that still needs doing.
+    static func adopt(_ leftovers: [Todo]) {
+        var doc = TaskListDoc.load()
+        let open = Set(doc.tasks.filter { !$0.isDone }.map { $0.title.lowercased() })
+        var seen = Set<String>()
+        for t in leftovers where !open.contains(t.task.lowercased()) && seen.insert(t.task.lowercased()).inserted {
+            var x = ListTask(id: Todo.newId(), title: t.task, created: t.from ?? today())
+            x.minutes = max(5, t.left); x.estimated = false; x.effort = t.effort
+            x.notes = t.from.flatMap { DateFormatter.ymd.date(from: $0) }.map { "Left over from " + $0.formatted(.dateTime.weekday(.wide)) } ?? ""
+            doc.tasks.insert(x, at: 0)
+        }
+        doc.save()
+    }
+
     /// Open tasks in the order they matter: overdue, due today, starred, due within 3 days, then by due date (undated
     /// last), oldest first.
     static func ranked(_ tasks: [ListTask], now: Date = Date()) -> [ListTask] {
@@ -162,7 +198,16 @@ enum TaskList {
         if let r = s.range(of: #"(?i)\s(due|by)\s+(today|tonight|tomorrow|tmrw|next week|mon(day)?|tue(s|sday)?|wed(nesday)?|thu(r|rs|rsday)?|fri(day)?|sat(urday)?|sun(day)?|\d{1,2}/\d{1,2}|(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2})(?=\s)"#,
                            options: .regularExpression) {
             let words = String(s[r]).trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1).map(String.init)
-            if words.count == 2, let d = dueDate(words[1], now: now) { t.due = DateFormatter.ymd.string(from: d); s.replaceSubrange(r, with: " ") }
+            if words.count == 2, let d = dueDate(words[1], now: now) {
+                t.due = DateFormatter.ymd.string(from: d)
+                var whole = r
+                // ...and a time right after it: "due wed 9am", "by fri at 11:59pm".
+                if let tr = s.range(of: #"(?i)^\s*(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2})(?=\s)"#, options: .regularExpression, range: r.upperBound..<s.endIndex),
+                   let hm = PlanParser.time(String(s[tr]).trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "at ", with: "")) {
+                    t.due_at = hm; whole = r.lowerBound..<tr.upperBound
+                }
+                s.replaceSubrange(whole, with: " ")
+            }
         }
         t.title = s.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return t.title.isEmpty ? nil : t

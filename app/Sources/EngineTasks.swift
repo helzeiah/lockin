@@ -6,14 +6,18 @@ extension Engine {
     /// Changes the list on disk and here.
     func editList(_ change: (inout [ListTask]) -> Void) {
         var d = TaskListDoc.load()
+        let before = WeekPlanner.signature(d.tasks)
         change(&d.tasks)
         d.save(); listTasks = d.tasks
+        // A deadline, length or finish changed: the week is planned again (the week planner owns its own sessions only).
+        if WeekPlanner.signature(d.tasks) != before { scheduleWeekPlan() }
     }
 
     /// Sessions finished elsewhere (a session's timer, the AI planner) tick their list task off too.
     func syncListFromPlan(_ d: TodoDoc) {
-        var list = TaskListDoc.load()
-        let finished = Set((d.items + (d.tomorrow ?? [])).filter(\.isDone).compactMap(\.task_id))
+        var list = TaskListDoc.load()   // also picks up yesterday's leftovers, which the rollover just added
+        // Only whole sessions finish a task; the week planner's pieces of one don't.
+        let finished = Set((d.items + (d.tomorrow ?? [])).filter { $0.isDone && !$0.isAuto && $0.part == nil && $0.full == nil }.compactMap(\.task_id))
         var changed = false
         for i in list.tasks.indices where finished.contains(list.tasks[i].id) && !list.tasks[i].isDone {
             list.tasks[i].done = today(); changed = true
@@ -45,7 +49,7 @@ extension Engine {
     func setListDone(_ id: String, _ done: Bool, plan: Bool = true) {
         updateListTask(id) { $0.done = done ? today() : nil }
         guard plan else { return }
-        for t in todos + tomorrow where t.task_id == id && t.isDone != done { setDone(t.id, done) }
+        for t in todos + tomorrow where t.task_id == id && t.isDone != done && (!done || !t.isAuto || t.id == block?.todoId) { setDone(t.id, done) }
     }
 
     /// Puts list tasks on a day's plan, then arranges the day (see arrangeDay). Their apps come from their words, the
@@ -62,10 +66,7 @@ extension Engine {
                 let match = TaskMatch.apps(for: t.title, cfg: cfg, history: history)
                 let item = Todo(id: Todo.newId(), task: t.title, block: match.rule ?? "", minutes: t.length, start: "",
                                 apps: match.apps, task_id: t.id, effort: t.effort)
-                added += level.map { l in
-                    let steps = l.group(t.steps ?? [], total: t.length)
-                    return TodoDoc.cut(item, l, steps: steps.count > 1 ? steps : [], firstStep: t.first_step)
-                } ?? [item]
+                added.append(item)   // arrangeDay fits it to the day's energy
             }
             let pieces = added
             await MainActor.run {
@@ -74,8 +75,8 @@ extension Engine {
                 d.save(); self.reloadTodos()
                 self.arrangeDay(day)
                 self.planning = false
-                self.showPlanNote("Added \(fresh.count) from your to-do list" + (day == .tomorrow ? " to tomorrow" : "")
-                                  + (pieces.count > fresh.count ? " in \(pieces.count) pieces" : ""))
+                self.showPlanNote("Added \(fresh.count) from your to-do list" + (day == .today ? "" : " to \(day.phrase)")
+                                  )
             }
         }
     }
@@ -90,15 +91,17 @@ extension Engine {
         var d = TodoDoc.load()
         var list = d.list(day)
         let keep = day == .today ? block?.todoId : nil
-        if let level = level(day) {
-            list = recut ? TodoDoc.recut(list, level, keep: keep)
-                         : list.flatMap { t in t.part == nil && !t.isDone && (t.spent ?? 0) == 0 && t.source == nil && t.id != keep
-                                                ? TodoDoc.cut(t, level, firstStep: listTasks.first { $0.id == t.task_id }?.first_step) : [t] }
-        }
+        let level = level(day)
+        list = recut && level != nil ? TodoDoc.recut(list, level!, keep: keep) : TodoDoc.fit(list, level, keep: keep)
         if reorder {
             let due = Dictionary(listTasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-            let offset = day == .today ? 0 : 1
-            list = TodoDoc.prioritized(list) { t in t.task_id.flatMap { due[$0]?.daysLeft() }.map { $0 - offset } }
+            let offset = day.offset
+            // Urgency is the last day there's time for it (a test's is the day before), counted from this day.
+            let base = day.date()
+            list = TodoDoc.prioritized(list, easyFirst: level == .small) { t in
+                t.task_id.flatMap { due[$0]?.lastWorkDay }.flatMap { Calendar.current.dateComponents([.day], from: base, to: $0).day }
+            }
+            _ = offset
         }
         if day == .today, Calendar.current.isDate(Stats.day(of: Date()), inSameDayAs: Date()) {
             let (now, busy, end) = bounds(.today)
@@ -178,7 +181,7 @@ extension Engine {
     /// Builds the day from your to-do list: its free time (see freeMinutes) filled with the most important tasks, then
     /// cut to the day's level and arranged hardest first. With the AI planner on, the AI makes the plan from the list.
     func fillFromList(_ day: PlanDay) {
-        if cfg.aiOn {
+        if cfg.aiOn && cfg.ai?.provider != "apple" && !day.isLater {   // Apple Intelligence: the planner below does it better
             sendToPlanner("Plan \(day == .today ? "the rest of today" : "tomorrow") from my to-do list: fill the free time with what matters most, hardest first.", day: day)
             return
         }
@@ -236,47 +239,6 @@ extension Engine {
                       subtitle: "\(t.dueLabel()), not on today's plan yet\(len)",
                       buttons: [CardButton(label: "Later", action: .dismiss), CardButton(label: "Plan it", action: .planListTask(t.id)),
                                 CardButton(label: "Lock in now", action: .startListTask(t.id), primary: true)]), close: 30)
-        }
-    }
-
-    // MARK: the AI's questions
-
-    /// Asks the AI planner for up to 3 questions about a task that would help plan it (what's involved, what it
-    /// depends on, what "done" means). They wait on the task until you answer or skip them.
-    func askAI(about id: String) {
-        guard cfg.aiOn, askingAI == nil, listTasks.contains(where: { $0.id == id }) else { return }
-        askingAI = id; listError = nil
-        let apple = cfg.ai?.provider == "apple"
-        Task.detached(priority: .userInitiated) {
-            var questions: [String] = [], failed: String?
-            do {
-                if apple {   // Apple Intelligence runs in the app; the helper writes the prompt
-                    let p = (try? JSONSerialization.jsonObject(with: Data(runCoach(["qprompt", id]).utf8))) as? [String: Any]
-                    guard let prompt = p?["prompt"] as? String else { throw AppleAI.failure(p?["error"] as? String ?? "couldn't build the prompt") }
-                    questions = try await AppleAI.questions(prompt: prompt)
-                } else {
-                    let o = (try? JSONSerialization.jsonObject(with: Data(runCoach(["questions", id]).utf8))) as? [String: Any]
-                    if let e = o?["error"] as? String { throw AppleAI.failure(e) }
-                    guard let q = o?["questions"] as? [String] else { throw AppleAI.failure("no answer from the AI") }
-                    questions = q
-                }
-            } catch { failed = error.localizedDescription }
-            let clean = questions.map { String($0.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(160)) }.filter { !$0.isEmpty }
-            let error = failed
-            await MainActor.run {
-                self.askingAI = nil
-                if let failed = error { self.listError = "Couldn't ask the AI: \(failed)" }   // and move on to the next task
-                self.updateListTask(id) { $0.ai_questions = Array(clean.prefix(3)) }
-            }
-        }
-    }
-
-    /// Your answer to one of the AI's questions (empty = skip it). Answers stay with the task for planning.
-    func answerAI(_ id: String, question: String, answer: String) {
-        updateListTask(id) { t in
-            t.ai_questions = (t.ai_questions ?? []).filter { $0 != question }
-            let a = answer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !a.isEmpty { t.qa = (t.qa ?? []) + [.init(q: question, a: a)] }
         }
     }
 }

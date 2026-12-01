@@ -199,20 +199,14 @@ class PromptAndApply(unittest.TestCase):
         self.assertEqual(fridge["task_id"], "t1")
         self.assertNotEqual(fridge["id"], "L:t1")
 
-    def test_questions_prompt_is_about_the_task(self):
-        (Path(self.tmp.name) / "tasks.json").write_text(json.dumps({"tasks": [{"id": "t1", "title": "Policy memo for gened 1120"}]}))
-        self.assertIn("Policy memo for gened 1120", self.coach.questions_context("t1")["prompt"])
-        with self.assertRaises(Exception):
-            self.coach.questions_context("nope")
-
     def test_the_day_level_and_hardest_first_reach_the_planner(self):
         doc = json.loads((Path(self.tmp.name) / "todos.json").read_text())
         doc["level"] = "small"
         (Path(self.tmp.name) / "todos.json").write_text(json.dumps(doc))
         (Path(self.tmp.name) / "tasks.json").write_text(json.dumps({"tasks": [{"id": "t1", "title": "Pset", "effort": 3}]}))
         p = self.coach.plan_context("plan my day", "today")["prompt"]
-        self.assertIn("COMMITMENT TODAY", p)
-        self.assertIn("5-10 minute steps", p)
+        self.assertIn("ENERGY TODAY", p)
+        self.assertIn("no session over 25 minutes", p)
         self.assertIn("hardest first", p)
         self.assertIn('"difficulty": "hard"', p)
 

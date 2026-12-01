@@ -4,6 +4,7 @@ import SwiftUI
 // The menu-bar popover: what's running (or next), one-click lock-in, your streak, and the way to everything else.
 struct MenuContent: View {
     @EnvironmentObject var e: Engine
+    @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -29,6 +30,7 @@ struct MenuContent: View {
             }
             HStack(spacing: 2) {
                 footerButton("Today", "sun.max") { Planner.shared.open(tab: .plan, day: .today) }
+                footerButton("To-do", "checklist") { Planner.shared.open(tab: .tasks) }
                 footerButton("Stats", "chart.bar") { Planner.shared.open(tab: .stats) }
                 Spacer()
                 iconButton("Settings", "gearshape") { SettingsWindow.open() }
@@ -37,7 +39,7 @@ struct MenuContent: View {
             .padding(.horizontal, 6).padding(.vertical, 6)
         }
         .frame(width: 300)
-        .background(SkinWash(strength: 1.3))
+        .background(SkinWash(strength: 1.3).id(e.skinId))
         .tint(Theme.accent)
     }
 
@@ -57,9 +59,9 @@ struct MenuContent: View {
                 }
                 HStack(spacing: 8) {
                     if e.locked && !e.isBreak {
-                        HoldButton(label: "Hold to end early", seconds: 2, tint: Theme.danger) { closePopover(); e.stopBlock(completed: false) }
+                        HoldButton(label: "Hold to stop", seconds: 2, tint: Theme.danger) { closePopover(); e.requestStop() }
                     } else {
-                        Button(e.isBreak ? "End break" : "End early") { closePopover(); e.stopBlock(completed: false) }.buttonStyle(SecondaryButtonStyle())
+                        Button(e.isBreak ? "End break" : "Stop") { closePopover(); e.requestStop() }.buttonStyle(SecondaryButtonStyle())
                     }
                     PauseButton()
                     if !e.isPaused { Button("+5 min") { closePopover(); e.addFive() }.buttonStyle(SecondaryButtonStyle()) }
@@ -72,8 +74,12 @@ struct MenuContent: View {
                     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(e.todos.isEmpty ? "Nothing planned yet" : "Not locked in").font(.system(size: 13.5, weight: .semibold))
-                        Text(e.todos.isEmpty ? "Plan your day in one line" : "\(e.todos.filter { !$0.isDone }.count) sessions left today")
+                        Text(e.todos.isEmpty ? "Plan your day in one line" : "\(e.todos.filter { !$0.isDone }.count) of \(e.todos.count) left today")
                             .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                        if e.cfg.earn_free_time ?? true {   // what stands between you and your free time
+                            Label(e.freeTimeEarned ? "Free time unlocked" : "Free time after \(e.earnLeft)", systemImage: e.freeTimeEarned ? "lock.open.fill" : "lock.fill")
+                                .font(.system(size: 11)).foregroundStyle(e.freeTimeEarned ? Theme.accent : Color.secondary).lineLimit(2)
+                        }
                     }
                 }
                 StreakStrip()

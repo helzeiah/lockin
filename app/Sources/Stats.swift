@@ -19,6 +19,7 @@ struct Stats {
     var endedEarly: [Date: Int] = [:]   // sessions stopped early (or by quitting lockin)
     var skips: [Date: Int] = [:]        // mornings skipped on the morning screen
     var passes: [Date: Int] = [:]       // "Give me 5 min" taken
+    var missed: [Date: Int] = [:]       // planned sessions whose time came and went without an answer, or skipped
     var byBlock: [(name: String, minutes: Int)] = []
     var first: Date?
     var goal: Int = 25                  // minutes for a day to count toward the streak
@@ -30,7 +31,7 @@ struct Stats {
         let parse = DateFormatter(); parse.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         if let text = try? String(contentsOf: Paths.log, encoding: .utf8) {
             for line in text.split(separator: "\n") {
-                guard line.contains("\"block_end\"") || line.contains("\"gate_skipped\"") || line.contains("\"pass\""),
+                guard line.contains("\"block_end\"") || line.contains("\"gate_skipped\"") || line.contains("\"pass\"") || line.contains("\"missed\""),
                       let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
                       let ts = (obj["ts"] as? String).flatMap(parse.date(from:)) else { continue }
                 let d = Stats.day(of: ts)
@@ -44,6 +45,7 @@ struct Stats {
                     else if obj["how"] as? String != "replaced" { s.endedEarly[d, default: 0] += 1 }
                 case "gate_skipped": s.skips[d, default: 0] += 1
                 case "pass": s.passes[d, default: 0] += 1
+                case "missed": s.missed[d, default: 0] += 1
                 default: break
                 }
             }
@@ -53,7 +55,17 @@ struct Stats {
             let m = b.tracked ? b.countedMinutes : max(0, Int((now.timeIntervalSince1970 - b.started - b.offSeconds) / 60))
             if m > 0 { s.add(m, at: now); blocks[b.name, default: 0] += m }
         }
-        s.byBlock = blocks.map { ($0.key, $0.value) }.sorted { $0.minutes > $1.minutes }
+        // The same task typed differently ("Formal typing practice" / "formal typing practice ") counts as one, shown
+        // with its capital first letter. "Focus" (a session with no task) reads as "No task".
+        var merged: [String: (name: String, minutes: Int)] = [:]
+        for (raw, m) in blocks {
+            let name = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            let key = name.lowercased()
+            let shown = name == "Focus" ? "No task" : name.prefix(1).uppercased() + name.dropFirst()
+            let cur = merged[key]
+            merged[key] = (cur.map { $0.name.first?.isUppercase == true ? $0.name : shown } ?? shown, (cur?.minutes ?? 0) + m)
+        }
+        s.byBlock = merged.values.map { ($0.name, $0.minutes) }.sorted { $0.minutes > $1.minutes }
         return s
     }
 
@@ -77,6 +89,8 @@ struct Stats {
     var weekEndedEarly: Int { weekSum(endedEarly) }
     var weekSkips: Int { weekSum(skips) }
     var weekPasses: Int { weekSum(passes) }
+    var weekMissed: Int { weekSum(missed) }
+    func missedCount(_ d: Date) -> Int { missed[d] ?? 0 }
     /// Share of all sessions ever that ran to the end, 0-100 (nil before the first one).
     var keptRate: Int? {
         let k = kept.values.reduce(0, +), e = endedEarly.values.reduce(0, +)
@@ -351,7 +365,7 @@ struct StatsView: View {
 
     private func reload() {
         stats = Stats.load(goal: e.cfg.stats_goal ?? 25, weekGoal: e.cfg.stats_week_goal ?? 5, live: e.block)
-        rewards = Rewards.load(goal: e.cfg.stats_goal ?? 25)
+        rewards = e.rewards()
     }
 
     private var tiles: some View {
@@ -368,6 +382,7 @@ struct StatsView: View {
         HStack(spacing: 10) {
             recordItem("\(stats.weekKept)", "kept", icon: "checkmark.circle.fill", tint: Theme.accent)
             recordItem("\(stats.weekEndedEarly)", "ended early", icon: "stop.circle.fill", tint: stats.weekEndedEarly > 0 ? Theme.danger : .secondary)
+            recordItem("\(stats.weekMissed)", stats.weekMissed == 1 ? "session missed" : "sessions missed", icon: "xmark.circle.fill", tint: stats.weekMissed > 0 ? Theme.danger : .secondary)
             recordItem("\(stats.weekSkips)", stats.weekSkips == 1 ? "morning skipped" : "mornings skipped", icon: "sunrise.fill", tint: stats.weekSkips > 0 ? Theme.flame : .secondary)
             recordItem("\(stats.weekPasses)", stats.weekPasses == 1 ? "pass taken" : "passes taken", icon: "hourglass", tint: .secondary)
         }

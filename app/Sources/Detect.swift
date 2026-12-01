@@ -23,10 +23,25 @@ enum Detect {
 
     @discardableResult
     static func osa(_ src: String) -> String? {
+        scriptLock.lock(); defer { scriptLock.unlock() }
         var err: NSDictionary?
-        guard let s = NSAppleScript(source: src) else { return nil }
+        guard let s = NSAppleScript(source: src) else { return nil }   // one-off scripts (tab switching): not kept
         let r = s.executeAndReturnError(&err)
         return err == nil ? r.stringValue : nil
+    }
+
+    /// The same few scripts run every couple of seconds (reading the front tab), so they're compiled once and kept.
+    /// NSAppleScript isn't thread-safe; runs are serialized on scriptLock.
+    private static let scriptLock = NSLock()
+    nonisolated(unsafe) private static var scripts: [String: NSAppleScript] = [:]
+    private static func compiled(_ src: String) -> NSAppleScript? {
+        if let s = scripts[src] { return s }
+        guard let s = NSAppleScript(source: src) else { return nil }
+        var err: NSDictionary?
+        guard s.compileAndReturnError(&err) else { return s }
+        if scripts.count > 24 { scripts.removeAll() }
+        scripts[src] = s
+        return s
     }
 
     /// Apps whose AppleScript access was turned off in System Settings (error -1743), so the menu can say so.
@@ -39,8 +54,9 @@ enum Detect {
     }
     /// Like osa(), but remembers whether macOS refused access to `app`.
     static func osa(_ src: String, app: String) -> String? {
+        scriptLock.lock(); defer { scriptLock.unlock() }
         var err: NSDictionary?
-        guard let s = NSAppleScript(source: src) else { return nil }
+        guard let s = compiled(src) else { return nil }
         let r = s.executeAndReturnError(&err)
         note(app, denied: (err?[NSAppleScript.errorNumber] as? Int) == -1743)
         return err == nil ? r.stringValue : nil
@@ -76,6 +92,105 @@ enum Detect {
         if browsers[c.app] != nil { (c.url, c.title) = browserTab(c.app) }
         else if withTerminals, terminals.contains(c.app) { c.project = claudeProject(c.app) }
         return c
+    }
+
+    // MARK: getting you back to work
+
+    /// Brings an app to the front, launching it if it isn't running. NSRunningApplication.activate() from a background
+    /// app is ignored since macOS 14 (cooperative activation), which left "Back to work" doing nothing; opening the app
+    /// through NSWorkspace always works.
+    @discardableResult static func focus(_ app: String) -> Bool {
+        let running = NSWorkspace.shared.runningApplications.first { $0.localizedName == app && $0.activationPolicy == .regular }
+        guard let url = running?.bundleURL ?? InstalledApps.url(for: app) else { return false }
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = true
+        cfg.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        return true
+    }
+
+    /// Switches a browser to the tab showing `url` (same page, ignoring the #fragment), in whichever window it's in,
+    /// and brings that window forward. False if no tab has it.
+    static func selectTab(_ browser: String, url: String) -> Bool {
+        let target = url.components(separatedBy: "#").first ?? url
+        guard !target.isEmpty else { return false }
+        return eachTab(browser, test: "(u starts with \"\(escape(target))\")")
+    }
+
+    /// Switches a browser's front window to its first tab that isn't a distraction (any window if the front one has
+    /// none). False if every tab is one.
+    static func selectSafeTab(_ browser: String, avoiding sites: [String]) -> Bool {
+        let checks = sites.filter { !$0.isEmpty }.prefix(60).map { "u contains \"\(escape($0))\"" }   // AppleScript ignores case
+        let bad = checks.isEmpty ? "false" : checks.joined(separator: " or ")
+        return eachTab(browser, test: "(u is not \"\") and not (\(bad))")
+    }
+
+    /// Switches to the first tab whose URL mentions `text` (a task rule's site).
+    static func selectTabContaining(_ browser: String, _ text: String) -> Bool {
+        !text.isEmpty && eachTab(browser, test: "(u contains \"\(escape(text))\")")
+    }
+
+    /// Runs over a browser's windows and tabs and selects the first tab where `test` (about `u`, its URL) holds.
+    private static func eachTab(_ browser: String, test: String) -> Bool { osa(tabScript(browser, test: test)) == "ok" }
+
+    static func tabScript(_ browser: String, test: String) -> String {
+        let u = "(URL of t as text)"
+        let src: String
+        if browsers[browser] == "safari" {
+            src = """
+            tell application "Safari"
+              repeat with w in windows
+                repeat with t in tabs of w
+                  set u to \(u)
+                  if \(test) then
+                    set current tab of w to t
+                    set index of w to 1
+                    activate
+                    return "ok"
+                  end if
+                end repeat
+              end repeat
+            end tell
+            return "none"
+            """
+        } else {
+            // How a tab gets picked differs: Dia has a focus command, Arc selects, the rest set the window's active tab.
+            let pick: String
+            switch browser {
+            case "Dia": pick = "focus t"
+            case "Arc": pick = "tell t to select\n                    set index of w to 1"
+            default: pick = "set active tab index of w to i\n                    set index of w to 1"
+            }
+            src = """
+            tell application "\(escape(browser))"
+              repeat with w in windows
+                set i to 0
+                repeat with t in tabs of w
+                  set i to i + 1
+                  set u to \(u)
+                  if \(test) then
+                    \(pick)
+                    activate
+                    return "ok"
+                  end if
+                end repeat
+              end repeat
+            end tell
+            return "none"
+            """
+        }
+        return src
+    }
+
+    /// Opens a page in a new tab of the browser's front window (a blank new tab without a URL).
+    static func openTab(_ browser: String, url: String?) { osa(openTabScript(browser, url: url)) }
+    static func openTabScript(_ browser: String, url: String?) -> String {
+        let u = url.map { " with properties {URL:\"\(escape($0))\"}" } ?? ""
+        if browsers[browser] == "safari" {
+            return "tell application \"Safari\" to tell front window to set current tab to (make new tab\(u))\ntell application \"Safari\" to activate"
+        }
+        let made = "make new tab at end of tabs of front window" + (u.isEmpty ? " with properties {URL:\"about:blank\"}" : u)
+        return "tell application \"\(escape(browser))\"\n" + (browser == "Dia" ? "  set t to \(made)\n  focus t\n" : "  \(made)\n") + "  activate\nend tell"
     }
 
     /// Makes text safe inside an AppleScript string literal.

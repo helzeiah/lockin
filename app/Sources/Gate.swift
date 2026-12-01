@@ -75,7 +75,7 @@ struct GateView: View {
         let h = Calendar.current.component(.hour, from: GateView.now)
         return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"
     }
-    private var open: [Todo] { e.todos.filter { !$0.isDone } }
+    private var open: [Todo] { e.todos.filter { !$0.isDone && !$0.isHabit } }
     private var first: Todo? { e.nextTodo }
     private var upcomingEvents: [CalEvent] {
         e.events.filter { !$0.allDay && $0.end > Date() && !e.isIgnored($0) }
@@ -125,9 +125,9 @@ struct GateView: View {
 
     private var yesterdayLine: String {
         guard let y = Calendar.current.date(byAdding: .day, value: -1, to: Stats.today) else { return "" }
-        let m = st.minutes(y), ended = st.ended(y), kept = st.keptCount(y)
-        if m == 0 && ended == 0 { return "Yesterday: nothing" }
-        return "Yesterday: \(fmtMinutes(m))" + (ended > 0 ? " · \(kept)/\(ended) kept" : "")
+        let m = st.minutes(y), ended = st.ended(y), kept = st.keptCount(y), missed = st.missedCount(y)
+        if m == 0 && ended == 0 && missed == 0 { return "Yesterday: nothing" }
+        return "Yesterday: \(fmtMinutes(m))" + (ended > 0 ? " · \(kept)/\(ended) kept" : "") + (missed > 0 ? " · \(missed) missed" : "")
     }
 
     private func pill(icon: String, tint: Color, text: String) -> some View {
@@ -150,10 +150,8 @@ struct GateView: View {
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary).monospacedDigit()
                 }
             }
-            LevelPicker(day: .today)
-            DayShapeCard(day: .today)
-                .padding(12)
-                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.05)))
+            DeadlineChips(day: .today)
+            HabitsRow(canLockIn: false)
             if open.isEmpty && upcomingEvents.isEmpty {
                 Text("Nothing planned yet. What are you locking in on today?")
                     .font(.system(size: 14)).foregroundStyle(.secondary).padding(.vertical, 6)
@@ -169,6 +167,17 @@ struct GateView: View {
             }
             QuickAddField(day: .today, autoFocus: open.isEmpty,
                           placeholder: open.isEmpty ? "leetcode 45, co-op web ui 90 at 2pm, essay intro 30" : "Add more…")
+            // How the day runs, below the plan: optional energy, then breaks and a finish time.
+            HStack(spacing: 10) {
+                Text("Energy").font(.system(size: 12.5, weight: .medium)).foregroundStyle(.secondary)
+                LevelPicker(day: .today, compact: true)
+                Text("optional").font(.system(size: 11.5)).foregroundStyle(.tertiary)
+                Spacer()
+            }
+            .padding(.top, 6)
+            DayShapeCard(day: .today)
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.white.opacity(0.05)))
         }
         .padding(20)
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(.white.opacity(0.06)))
@@ -182,7 +191,7 @@ struct GateView: View {
             VStack(spacing: 10) {
                 HStack(spacing: 12) {
                     Button { lockIn(f) } label: {
-                        Label("Lock in: \(f.task.prefix(28))\(f.task.count > 28 ? "…" : "") · \(f.left) min", systemImage: "lock.fill")
+                        Label("Start now: \(f.task.prefix(28))\(f.task.count > 28 ? "…" : "") · \(f.left) min", systemImage: "lock.fill")
                     }
                     .buttonStyle(PrimaryButtonStyle(large: true))
                     Button("Start my day") { startDay() }.buttonStyle(SecondaryButtonStyle(large: true))

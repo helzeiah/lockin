@@ -162,10 +162,13 @@ def day_end_time(cfg, day=None, shape=None):
     end = (shape or {}).get("finish") or cfg.get("day_end") or "23:30"
     try:
         eh, em = map(int, end.split(":"))
-    except ValueError:
-        eh, em = 23, 30
+        t = dt.time(eh, em)
+    except (ValueError, TypeError):
+        eh, t = 23, dt.time(23, 30)
     day = day or dt.date.today()
-    return dt.datetime.combine(day, dt.time(eh, em))
+    if eh < DAY_STARTS_AT:   # "done by 12:30 AM" is the night after the day, not that morning
+        day += dt.timedelta(days=1)
+    return dt.datetime.combine(day, t)
 
 
 def day_shape(doc, tomorrow=False):
@@ -297,10 +300,10 @@ def plan_context(text, day="today"):
             notes = ""
     which = f"tomorrow ({pdate:%A %B %d})" if tomorrow else "today"
     level = doc.get("tomorrow_level" if tomorrow else "level")
-    sizes = {"small": "5-10", "medium": "25-45", "large": "60-90"}
+    sizes = {"small": "15-25", "large": "60-90"}
     level_rule = {
-        "small": "Starting feels hard today. Break every task into tiny, concrete 5-10 minute steps, each one simple enough to start without thinking (\"open the doc and write the first heading\"), one item per step.",
-        "medium": "A normal day. Sessions of 25-45 minutes; split longer tasks into pieces that size.",
+        "small": "Low energy today. Plan a lighter day: no session over 25 minutes, the easiest and most urgent first to build momentum, and only what really matters today.",
+        "medium": "",
         "large": "They have room for deep work today. Long unbroken blocks of 60-90 minutes; split anything longer into blocks that size, and don't chop shorter work into small bits.",
     }.get(level, "")
     breaks_rule = f"{break_after(cfgj, 30)} min after a 30-minute one, {break_after(cfgj, 90)} min after 90 minutes"
@@ -320,7 +323,7 @@ How to update:
   using its "L:" ref, its title as the task, and its minutes if it has them; use its notes to size and order it.
   For a narrow edit ("done X", "free at 8") leave the list alone.
 - One concrete action per item ("Write the intro section of the essay"). {("Chunks of " + sizes[level] + " minutes.") if level in sizes else "Chunks of 25-90 minutes."}
-{("- COMMITMENT TODAY: " + level_rule + chr(10)) if level_rule else ""}- Order unfinished items hardest first while they're fresh: most time-sensitive (overdue, due today, then tomorrow),
+{("- ENERGY TODAY: " + level_rule + chr(10)) if level_rule else ""}- Order unfinished items hardest first while they're fresh: most time-sensitive (overdue, due today, then tomorrow),
   then the hardest (list "difficulty", else the longest), then the longest. Easier, lower-stress items go later in the day.
 - "why": at most 8 words.
 - SCHEDULE unfinished items: a 24h HH:MM "start", back to back with a break after each ({breaks_rule}), inside the free windows,
@@ -342,40 +345,6 @@ To-do list (not on the plan yet): {json.dumps(todo_list)}
 Their message:
 {text[:4000]}"""
     return {"cfg": cfgj, "prompt": prompt, "schema": schema, "doc": doc, "items": items, "backlog": backlog, "chat": chat, "tomorrow": tomorrow}
-
-
-def questions_context(task_id):
-    """The prompt for the AI's questions about one to-do list task, and the answer's schema."""
-    cfg = load_config()
-    try:
-        tasks = json.loads(TASKS.read_text()).get("tasks", [])
-    except (OSError, json.JSONDecodeError, AttributeError):
-        tasks = []
-    t = next((x for x in tasks if isinstance(x, dict) and x.get("id") == task_id), None)
-    if not t:
-        raise ai.AIError("that task isn't on the list")
-    about = (cfg.get("about_me") or "").strip() or "no details given"
-    schema = {"type": "object", "properties": {"questions": {"type": "array", "items": {"type": "string"},
-              "description": "0 to 3 short questions"}}, "required": ["questions"], "additionalProperties": False}
-    prompt = f"""You help someone plan a task from their to-do list inside a focus app. About them: {about}
-Ask at most 3 short questions whose answers would change how this task gets planned: what exactly is involved or
-how big it is, what it depends on or who it's waiting on, what "done" looks like, or a deadline detail that isn't clear.
-Don't ask what they've already said below. Don't ask when it's due or how long it takes unless it's still unclear.
-Each question under 15 words, plain and specific to this task. If the task is already clear, return no questions.
-
-Task: {t.get("title", "")}
-What they've said about it: {json.dumps(task_line(t))}
-Today: {plan_date():%A %B %d}"""
-    return {"cfg": cfg, "prompt": prompt, "schema": schema}
-
-
-def questions_from_ai(task_id):
-    ctx = questions_context(task_id)
-    res = ai.ask_json(ctx["cfg"], ctx["prompt"], ctx["schema"])
-    qs = res.get("questions") if isinstance(res, dict) else None
-    if not isinstance(qs, list):
-        raise ai.AIError("the AI's answer wasn't a list of questions")
-    return [" ".join(str(q).split())[:160] for q in qs if str(q).strip()][:3]
 
 
 def breakdown_context(task_id):
@@ -485,10 +454,10 @@ def apply_plan(ctx, text, res):
         used.add(it["id"])
         it["block"] = ""
         if old:   # what the app knows about an item survives a re-plan: time worked, its apps, its rule, repeat, list task
-            for k in ("spent", "apps", "block", "source", "ref", "task_id", "effort", "group", "whole", "part", "parts"):
+            for k in ("spent", "apps", "block", "source", "ref", "task_id", "effort", "group", "whole", "part", "parts", "pinned", "auto", "full", "missed"):
                 if old.get(k):
                     it[k] = old[k]
-        elif ref in listed and ref not in used:   # pulled in from the to-do list
+        elif ref in listed:   # pulled in from the to-do list (several pieces of one task can share it)
             it["task_id"] = listed[ref]["id"]
             if listed[ref].get("effort") in (1, 2, 3):
                 it["effort"] = listed[ref]["effort"]
@@ -617,12 +586,6 @@ if __name__ == "__main__":
             payload = json.loads(sys.stdin.read() or "{}")
             text = str(payload.get("text") or "")
             print(json.dumps(apply_plan(plan_context(text, day), text, payload.get("result"))))
-        except Exception as e:
-            print(json.dumps({"error": str(e)[:200]}))
-    elif cmd in ("questions", "qprompt"):   # qprompt: Apple Intelligence runs in the app, so just the prompt
-        try:
-            tid = sys.argv[2] if len(sys.argv) > 2 else ""
-            print(json.dumps({"questions": questions_from_ai(tid)} if cmd == "questions" else {"prompt": questions_context(tid)["prompt"]}))
         except Exception as e:
             print(json.dumps({"error": str(e)[:200]}))
     elif cmd in ("tiny", "tprompt"):   # tprompt: Apple Intelligence runs in the app, so just the prompt
