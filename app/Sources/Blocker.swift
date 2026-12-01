@@ -118,7 +118,8 @@ struct BlockerCard: View {
     private var footnote: String {
         let tab = isBrowser && isSite ? "The tab stays open. " : ""
         if e.locked {
-            return kind == .site || isSite ? tab + "Locked mode: no passes." : "Locked mode: it gets hidden in a moment."
+            return kind == .site || isSite ? tab + "Locked mode: no passes."
+                : e.hideIn > 0 ? "Locked mode: hiding \(thing) in \(e.hideIn)…" : "Locked mode: \(thing) is hidden until the session ends."
         }
         let left = e.passesLeft
         let scope = kind == .earn ? "today" : "this session"

@@ -124,8 +124,7 @@ final class Engine: ObservableObject {
     /// Where the work was this session, newest first: apps and browser tabs you were on task in (a few, so one you've
     /// closed since has a fallback). "Back to work" goes to the first one that's still there.
     private var recentWork: [(app: String, url: String)] = []
-    /// Just sent you back to work: give the switch a moment before covering again (no flicker, no loop).
-    private var coverGraceUntil = Date.distantPast
+
     private var lastIdleNudge = Date().addingTimeInterval(-30 * 60)
     private var lastBlockEnd = Date.distantPast
     private(set) var nextBreakMinutes = 5      // what the last session earned (Config.breakAfter)
@@ -169,6 +168,9 @@ final class Engine: ObservableObject {
     // Passes: "Give me 5 min" waits a few seconds (friction), runs out, and doesn't exist in Locked mode.
     static let snoozesPerBlock = 2
     static let snoozeWait = 10.0
+    static let lockedHideDelay = 3.0   // Locked mode: a covered app is hidden this long after the cover goes up
+    /// Seconds until Locked mode hides the covered app (for the cover's countdown).
+    var hideIn: Int { max(0, Int((Engine.lockedHideDelay - Date().timeIntervalSince(coverShownAt)).rounded(.up))) }
     var locked: Bool { cfg.locked }
     /// Free time is earned: today counts, and (unless it's set to the goal only) everything on today's plan is done.
     var freeTimeEarned: Bool {
@@ -1153,7 +1155,6 @@ final class Engine: ObservableObject {
     /// Shows the cover, or moves it along with its window. A new cover is logged (the recap counts it) and plays a
     /// soft sound, at most every 30 seconds. In Locked mode a covered app gets hidden a moment later.
     private func cover(_ new: Blocked) {
-        if Date() < coverGraceUntil { return }   // you're on your way back to work
         let fresh = blocked?.app != new.app || blocked?.site != new.site || blocked?.kind != new.kind
         if fresh {
             appendLog(["type": "blocked", "name": block?.name ?? "free time", "what": new.site.isEmpty ? new.app : new.site])
@@ -1165,7 +1166,8 @@ final class Engine: ObservableObject {
         blocked = new
         if fresh, locked, new.site.isEmpty, new.kind != .site {
             let app = new.app
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            // Long enough to read the cover (it counts down), so the app vanishing doesn't look like a glitch.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Engine.lockedHideDelay) { [weak self] in
                 guard let self, self.blocked?.app == app, self.blocked?.site.isEmpty == true else { return }
                 self.hideBlockedApp()
             }
@@ -1214,7 +1216,7 @@ final class Engine: ObservableObject {
     /// Hides the covered app (it keeps running) and goes back to the last on-task app.
     func hideBlockedApp() {
         guard let app = blocked?.app else { return }
-        NSWorkspace.shared.runningApplications.first { $0.localizedName == app }?.hide()
+        Detect.hide(app)
         backToWork()
     }
     /// ⌘Q on the cover: quits the covered app. Over a site the browser may be one you need, so the tab closes instead.
@@ -1247,13 +1249,11 @@ final class Engine: ObservableObject {
         let covered = blocked
         let app = covered?.app ?? Detect.frontApp()
         let isBrowser = Detect.browsers[app] != nil
-        blocked = nil
-        coverGraceUntil = Date().addingTimeInterval(3)
+        // The cover stays up until you're really somewhere else: the next check clears it once the front app or tab
+        // changes. (Taking it down first let the distraction through whenever the switch didn't happen.)
         let work = recentWork, sites = preset?.sites ?? [], apps = preset?.apps ?? cfg.lockin_apps ?? []
         let avoid = cfg.block_sites + cfg.distractions.sites
-        if let c = covered, c.site.isEmpty, !isBrowser, !neverCover(c.app) {   // an app that isn't part of this: out of the way
-            NSWorkspace.shared.runningApplications.first { $0.localizedName == c.app }?.hide()
-        }
+        if let c = covered, c.site.isEmpty, !isBrowser, !neverCover(c.app) { Detect.hide(c.app) }   // not part of this: out of the way
         appendLog(["type": "back_to_work", "from": covered.map { $0.site.isEmpty ? $0.app : $0.site } ?? app])
         DispatchQueue.global(qos: .userInitiated).async {
             let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.localizedName))
@@ -1274,6 +1274,8 @@ final class Engine: ObservableObject {
             // 4. One of the session's apps.
             if let next = apps.first(where: { $0 != app && running.contains($0) }) ?? apps.first(where: { $0 != app }) { Detect.focus(next) }
         }
+        // Look again right after the switch, so the cover comes down as soon as you're back (not on the next check).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.check() }
     }
 
     // MARK: to-dos

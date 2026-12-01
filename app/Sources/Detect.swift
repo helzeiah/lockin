@@ -109,6 +109,17 @@ enum Detect {
         return true
     }
 
+    /// Hides an app (it keeps running). Some apps ignore a hide request from another app, so if it's still the front
+    /// app a moment later it's asked again through System Events.
+    static func hide(_ app: String) {
+        guard let r = NSWorkspace.shared.runningApplications.first(where: { $0.localizedName == app && $0.activationPolicy == .regular }) else { return }
+        if !r.hide() || NSWorkspace.shared.frontmostApplication?.processIdentifier == r.processIdentifier {
+            DispatchQueue.global(qos: .userInitiated).async {
+                osa("tell application \"System Events\" to set visible of (first process whose unix id is \(r.processIdentifier)) to false")
+            }
+        }
+    }
+
     /// Switches a browser to the tab showing `url` (same page, ignoring the #fragment), in whichever window it's in,
     /// and brings that window forward. False if no tab has it.
     static func selectTab(_ browser: String, url: String) -> Bool {
