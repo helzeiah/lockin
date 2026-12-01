@@ -10,10 +10,17 @@ struct FocusApp: App {
         MenuBarExtra {
             MenuContent().environmentObject(e)
         } label: {
-            Image(nsImage: MenuIcon.image(for: e))
+            MenuLabel().environmentObject(e)
         }
         .menuBarExtraStyle(.window)
     }
+}
+
+/// The menu-bar icon: the ring fills with the session, so it follows the clock.
+struct MenuLabel: View {
+    @EnvironmentObject var e: Engine
+    @ObservedObject private var clock = Clock.shared
+    var body: some View { Image(nsImage: MenuIcon.image(for: e)) }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -36,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case "stop": e.stopBlock(completed: false)
                 case "plan": Planner.shared.open(tab: .plan, day: .today)
                 case "tomorrow": Planner.shared.open(tab: .plan, day: .tomorrow)
+                case "todo": Planner.shared.open(tab: .tasks)
                 case "today": e.showPlan()
                 case "recap": e.showRecap()
                 case "stats": e.showStats()
@@ -55,6 +63,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         Task { @MainActor in Planner.shared.open() }
         return false
+    }
+
+    // Quitting during a session asks first (it counts as breaking it). Logging out, restarting or shutting down doesn't.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            let e = Engine.shared
+            let systemQuit = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
+            guard e.block?.kind == "focus", !e.quitConfirmed, !systemQuit else { return .terminateNow }
+            e.askToQuit()
+            return .terminateCancel
+        }
     }
 
     // Quitting mid-session is on the record; the session picks back up on the next launch.

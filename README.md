@@ -25,23 +25,34 @@
 - **Your day comes first.** The first time you use your Mac each day, your plan covers the screen. Lock in on the
   first session or start your day. Skipping takes a 3-second hold and a reason, and it goes on the record.
 - **Plan in one line.** Type `leetcode 45, essay intro 30 at 2pm` and lockin times it around your calendar, then edit
-  with `done leetcode` or `free at 8`. No AI needed. An optional AI planner can rework the day for you: Apple
-  Intelligence on your Mac (free), your Claude subscription, an API key, or a local model.
-- **A block that holds.** A session allows only the few apps it needs, picked from the task's words. Everything else
+  with `done leetcode` or `free at 8`. No AI needed. An optional AI planner handles the rest ("do the essay before
+  stats", "I have class till 4:30"): Apple Intelligence on your Mac (free and private), your Claude subscription, an
+  API key, or a local model.
+- **Your week, planned from deadlines.** Add `physics midterm due thu 5h` to your to-do list and lockin spreads the
+  work over the days before it, lightest days first, up to the hours a day you choose. A test's work ends the day
+  before it. It re-plans every morning, so what you miss moves forward instead of piling up.
+- **Daily habits.** Typing practice, a language, a workout: each gets its own streak, checked off with a tap or a
+  session.
+- **A block that holds.** A session allows only the few apps it needs: the ones you really worked in on similar
+  tasks, or sensible ones for that kind of work. Everything else
   gets covered, and in Locked mode it gets hidden. The cover takes the keyboard too, so there's no typing around it.
-- **Earn your free time.** YouTube, games and the rest stay covered until today's goal is met. Then they're yours.
-- **Accountability you can see.** Streaks, a year of history, and an honest record: sessions kept vs. ended early,
-  mornings skipped, passes taken. Planned sessions start on their own, and calendar events ask before they lock you in.
+- **Earn your free time.** YouTube, games and the rest stay covered until today's plan is done and your goal is met.
+  Then a reward screen tells you so, and they're yours.
+- **Accountability you can see.** When a planned session comes up, you start it, push it 10 minutes, or say no.
+  Ignoring it counts as missed. Quitting lockin mid-session asks first and counts as broken. Streaks, a year of
+  history, and an honest record: sessions kept, ended early and missed, mornings skipped, passes taken.
 - **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, a streak fire that changes color the
-  longer you keep it, and skins you unlock and equip. Only active minutes count, so idling or a mouse jiggler earns nothing.
+  longer you keep it, and skins you unlock and equip. XP only comes from finished sessions and active minutes, so
+  starting one and walking away, idling or a mouse jiggler earns nothing.
 
-<p align="center"><img src="docs/island.png" width="820" alt="A planned session starting: a card drops out of the notch and starts it in 12 seconds unless you snooze it"></p>
-<p align="center"><img src="docs/morning.png" width="820" alt="The morning screen: today's plan, your streak, and a button to lock in"></p>
+<p align="center"><img src="docs/island.png" width="820" alt="A planned session coming up: a card drops out of the notch with Start, In 10 min and Not today"></p>
+<p align="center"><img src="docs/today.png" width="820" alt="Today: the week strip with deadlines, daily habits with streaks, and timed sessions with the apps each one allows"></p>
 <p align="center">
-  <img src="docs/today.png" width="410" alt="Today: timed sessions with the apps each one allows">
+  <img src="docs/todo.png" width="410" alt="The to-do list: deadlines, lengths, progress, and the days each task is planned on">
   &nbsp;
   <img src="docs/cover.png" width="410" alt="The cover over a distracting site during a session">
 </p>
+<p align="center"><img src="docs/morning.png" width="820" alt="The morning screen: today's plan, habits, your streak, and a button to lock in"></p>
 <p align="center"><img src="docs/stats.png" width="560" alt="Stats: your rank, streak, history, the week on the record, badges and skins"></p>
 
 ## Install
@@ -83,8 +94,9 @@ git clone https://github.com/helzeiah/lockin.git && cd lockin
 ```
 
 `app/Sources` is the SwiftUI app. `Engine.swift` holds sessions, covers and the daily loop. `Gate.swift` is the
-morning screen, `Planner.swift` is Today, `PlanParser.swift` reads the one-line plans, and `Match.swift` picks each
-task's apps. `app/Helper` has the Python helper for the AI planner, the recap and free time slots. It runs on the
+morning screen, `Planner.swift` is Today, `Week.swift` plans the week from deadlines and keeps habits,
+`PlanParser.swift` reads the one-line plans, `PlanOps.swift` turns Apple Intelligence's answers into plan edits, and
+`Match.swift` picks each task's apps. `app/Helper` has the Python helper for the AI planner, the recap and free time slots. It runs on the
 Python that ships with macOS. Pushing a `v*` tag builds a release.
 
 macOS ties permissions to the app's signature. To keep them across rebuilds, create a free local code-signing

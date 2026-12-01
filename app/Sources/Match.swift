@@ -40,10 +40,20 @@ enum TaskMatch {
         return best?.rule
     }
 
-    struct Past { var task: String; var apps: [String] }
+    struct Past { var task: String; var apps: [String]; var used: [String: Int] = [:]; var offline = false }
 
-    /// Finished and started sessions that recorded their apps, newest first.
+    /// Finished and started sessions that recorded their apps, newest first, with the minutes each app really got.
+    private static let historyLock = NSLock()
+    nonisolated(unsafe) private static var historyCache: (key: String, value: [Past])?
     static func history(limit: Int = 300) -> [Past] {
+        let key = "\(LogStamp.current())|\(limit)"
+        historyLock.lock(); defer { historyLock.unlock() }
+        if let c = historyCache, c.key == key { return c.value }
+        let v = readHistory(limit: limit)
+        historyCache = (key, v)
+        return v
+    }
+    private static func readHistory(limit: Int) -> [Past] {
         guard let text = try? String(contentsOf: Paths.log, encoding: .utf8) else { return [] }
         var out: [Past] = []
         for line in text.split(separator: "\n").suffix(4000).reversed() where line.contains("\"apps\"") {
@@ -51,31 +61,88 @@ enum TaskMatch {
                   ["block_end", "block_start"].contains(obj["type"] as? String ?? ""),
                   let task = obj["task"] as? String, !task.isEmpty,
                   let apps = obj["apps"] as? [String], !apps.isEmpty else { continue }
-            out.append(Past(task: task, apps: apps))
+            out.append(Past(task: task, apps: apps, used: obj["used"] as? [String: Int] ?? [:], offline: obj["offline"] as? Bool ?? false))
             if out.count >= limit { break }
         }
         return out
     }
 
-    /// The apps from the most similar past task (at least 3 shared letters of real words), newest on ties.
-    static func learned(for task: String, history: [Past]) -> [String]? {
+    /// What similar past tasks needed. Sessions that recorded real use vote with their minutes per app, so the apps
+    /// you actually worked in win over the ones that were just allowed; older sessions vote with what they allowed.
+    /// Apps that make up the top 90% of the time are kept. Nil without a similar task (3+ shared letters of words).
+    static func learned(for task: String, history: [Past], never: [String] = []) -> [String]? {
         let tw = words(task)
-        var best: (apps: [String], score: Int)?
+        var votes: [String: Double] = [:], best = 0
         for p in history {
             let score = words(p.task).intersection(tw).reduce(0) { $0 + $1.count }
-            if score >= 3, score > (best?.score ?? 0) { best = (p.apps, score) }
+            guard score >= 3 else { continue }
+            best = max(best, score)
+            let weight = Double(score)
+            if p.used.isEmpty { for a in p.apps { votes[a, default: 0] += weight * 5 } }
+            else { for (a, m) in p.used { votes[a, default: 0] += weight * Double(m) } }
         }
-        return best?.apps
+        guard best > 0 else { return nil }
+        let ranked = votes.filter { v in anyIn(v.key, never) == nil }.sorted { $0.value > $1.value }
+        let total = ranked.reduce(0) { $0 + $1.value }
+        var out: [String] = [], sum = 0.0
+        for (a, v) in ranked where sum < total * 0.9 || out.isEmpty { out.append(a); sum += v }
+        return out.isEmpty ? nil : Array(out.prefix(8))
     }
 
-    /// The apps a session for this task allows, and the task rule behind them (if one matched).
-    static func apps(for task: String, cfg: Config, history: [Past]? = nil) -> (apps: [String], rule: String?) {
+    /// Whether a task happens off the Mac (paper, a book), so time away counts: a word that says so, or a similar
+    /// past session you marked "on paper".
+    static let offlineWords: Set<String> = ["paper", "book", "books", "textbook", "notebook", "printed", "printout", "worksheet",
+                                            "handwritten", "handwrite", "offline", "whiteboard", "physical"]
+    static func offline(for task: String, history: [Past]) -> Bool {
+        let tw = words(task)
+        if !tw.isDisjoint(with: offlineWords) { return true }
+        var best: (offline: Bool, score: Int)?
+        for p in history {
+            let score = words(p.task).intersection(tw).reduce(0) { $0 + $1.count }
+            if score >= 3, score > (best?.score ?? 0) { best = (p.offline, score) }
+        }
+        return best?.offline ?? false
+    }
+
+    /// What kind of work a task is, from its words, and the apps that kind of work uses (only the installed ones are
+    /// picked). For a first session on something new, before there's any history.
+    static let kinds: [(words: [String], apps: [String])] = [
+        (["code", "coding", "leetcode", "bug", "debug", "feature", "pr", "deploy", "api", "app", "backend", "frontend", "refactor", "build", "project", "repo", "script"],
+         ["Visual Studio Code", "Code", "Cursor", "Zed", "Xcode", "IntelliJ IDEA", "PyCharm", "CLion", "WebStorm", "Terminal", "iTerm2", "Warp", "Ghostty", "Claude"]),
+        (["essay", "paper", "write", "writing", "draft", "report", "thesis", "memo", "statement", "outline", "cover", "letter", "blog"],
+         ["Pages", "Microsoft Word", "Notion", "Obsidian", "Notes"]),
+        (["math", "pset", "problem", "problems", "calc", "calculus", "algebra", "stats", "statistics", "physics", "chem", "chemistry", "homework", "hw", "exam", "midterm", "final", "quiz", "test", "study", "review", "lecture", "notes", "flashcards", "reading"],
+         ["GoodNotes", "Notability", "Notes", "Preview", "Anki", "Zotero", "Obsidian", "Notion"]),
+        (["slides", "deck", "presentation", "pitch"], ["Keynote", "Microsoft PowerPoint"]),
+        (["spreadsheet", "budget", "sheet", "data", "excel"], ["Numbers", "Microsoft Excel"]),
+        (["design", "figma", "mockup", "ui", "logo"], ["Figma", "Sketch"]),
+        (["email", "emails", "inbox", "reply", "apply", "application", "applications"], ["Mail", "Spark", "Outlook"]),
+        (["meeting", "call", "standup", "interview"], ["zoom.us", "Microsoft Teams", "FaceTime"]),
+    ]
+    static func kindApps(for task: String, installed: Set<String>) -> [String] {
+        let tw = words(task)
+        var out: [String] = []
+        for k in kinds where !tw.isDisjoint(with: k.words) {
+            for a in k.apps where installed.contains(a) && !out.contains(a) { out.append(a) }
+        }
+        return out
+    }
+
+    /// The apps a session for this task allows, and the task rule behind them (if one matched): a task rule, else
+    /// what similar tasks really used, else the apps for that kind of work plus your browser, else your lock-in apps.
+    /// Distracting apps are never picked for you.
+    static func apps(for task: String, cfg: Config, history: [Past]? = nil, installed: Set<String>? = nil) -> (apps: [String], rule: String?) {
         let fallback = cfg.lockin_apps ?? []
         if let r = rule(for: task, in: cfg.blocks) {
             let ra = r.apps ?? []
             return (ra.isEmpty ? fallback : ra, r.name)
         }
-        if let l = learned(for: task, history: history ?? self.history()) { return (l, nil) }
+        if let l = learned(for: task, history: history ?? self.history(), never: cfg.distractions.apps) { return (l, nil) }
+        let kind = kindApps(for: task, installed: installed ?? Set(InstalledApps.all.map(\.name)))
+        if !kind.isEmpty {
+            let browsers = fallback.filter { Detect.browsers[$0] != nil }
+            return (kind.prefix(5) + browsers.filter { !kind.contains($0) }, nil)
+        }
         return (fallback, nil)
     }
 }

@@ -42,7 +42,9 @@ struct Ring: View {
             Circle().trim(from: 0, to: max(0.001, min(1, progress)))
                 .stroke(color == Theme.accent ? Theme.accentRing : AnyShapeStyle(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                .animation(.linear(duration: 1), value: progress)
+                // Animates in whole-percent steps: a per-second sliver isn't visible, and animating every one kept
+                // the notch redrawing at 60 frames a second for the whole session.
+                .animation(.easeOut(duration: 0.4), value: Int(progress * 100))
         }
         .frame(width: size, height: size)
     }

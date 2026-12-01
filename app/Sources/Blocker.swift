@@ -69,11 +69,12 @@ final class BlockerController {
 
 /// The cover: real blur over the window, the card on top.
 struct BlockerView: View {
+    @EnvironmentObject var e: Engine
     var body: some View {
         ZStack {
             VisualEffect(material: .fullScreenUI)
             Color.black.opacity(0.22)
-            BlockerCard()
+            if e.blocked != nil { BlockerCard() }   // hidden panel: no card, so the clock doesn't redraw it
         }
     }
 }
@@ -89,6 +90,7 @@ func siteDisplayName(_ site: String) -> String {
 
 struct BlockerCard: View {
     @EnvironmentObject var e: Engine
+    @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
 
     private var kind: Blocked.Kind { e.blocked?.kind ?? .site }
     private var isSite: Bool { !(e.blocked?.site ?? "").isEmpty }
@@ -104,8 +106,7 @@ struct BlockerCard: View {
         let doing = e.block?.task ?? "this session"
         switch kind {
         case .earn:
-            let need = max(1, e.goal - e.todayMinutes)
-            return "\(need) more focused minute\(need == 1 ? "" : "s") today and \(thing) is yours."
+            return "Finish \(e.earnLeft) and \(thing) is yours."
         case .strict:
             let apps = (e.block?.apps ?? []).prefix(3).joined(separator: ", ")
             return apps.isEmpty ? "You're locked in on \(doing)." : "This session is for \(apps). Head back and keep going."
