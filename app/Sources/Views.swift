@@ -36,15 +36,17 @@ struct Ring: View {
     var size: CGFloat = 14
     var width: CGFloat = 2.4
     var track: Color = Color.white.opacity(0.18)
+    /// Off when the caller animates `progress` itself (HoldButton's slow fill): this ring's own 0.4s ease would win.
+    var animated = true
     var body: some View {
         ZStack {
             Circle().stroke(track, lineWidth: width)
-            Circle().trim(from: 0, to: max(0.001, min(1, progress)))
+            let arc = Circle().trim(from: 0, to: max(0.001, min(1, progress)))
                 .stroke(color == Theme.accent ? Theme.accentRing : AnyShapeStyle(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
                 .rotationEffect(.degrees(-90))
-                // Animates in whole-percent steps: a per-second sliver isn't visible, and animating every one kept
-                // the notch redrawing at 60 frames a second for the whole session.
-                .animation(.easeOut(duration: 0.4), value: Int(progress * 100))
+            // Animates in whole-percent steps: a per-second sliver isn't visible, and animating every one kept
+            // the notch redrawing at 60 frames a second for the whole session.
+            if animated { arc.animation(.easeOut(duration: 0.4), value: Int(progress * 100)) } else { arc }
         }
         .frame(width: size, height: size)
     }
@@ -71,9 +73,10 @@ struct GoalRing: View {
 /// The streak: a flame and the number of days in a row.
 struct StreakBadge: View {
     var streak: Int
+    var freezes = 0
     var body: some View {
         HStack(spacing: 5) {
-            StreakFire(streak: streak, size: 22)
+            StreakFire(streak: streak, size: 22, freezes: freezes)
             VStack(alignment: .leading, spacing: -1) {
                 Text("\(streak)").font(Theme.number(17)).monospacedDigit()
                 Text(streak == 1 ? "day" : "days").font(.system(size: 9.5, weight: .medium)).foregroundStyle(.secondary)
@@ -176,7 +179,7 @@ struct HoldButton: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Ring(progress: progress, color: tint, size: 13, width: 2, track: Color.primary.opacity(0.15))
+            Ring(progress: progress, color: tint, size: 13, width: 2, track: Color.primary.opacity(0.15), animated: false)   // fills over the whole hold
             Text(holding ? "Keep holding…" : label).font(.system(size: 12.5, weight: .medium))
         }
         .foregroundStyle(tint)

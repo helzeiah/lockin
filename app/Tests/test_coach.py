@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -118,6 +119,23 @@ class Doc(unittest.TestCase):
         self.assertIn("sick", text)
         self.assertIn("1 pass", text)
 
+    def test_recap_counts_parked_ideas_and_phone_pulls(self):
+        log = Path(self.tmp.name) / "log.jsonl"
+        rows = [
+            {"type": "block_end", "name": "Focus", "task": "Essay", "completed": True, "focused_min": 45, "ts": "2026-11-23T10:00:00"},
+            {"type": "parked", "id": "a", "ts": "2026-11-23T10:10:00"},
+            {"type": "parked", "id": "b", "ts": "2026-11-23T10:20:00"},
+            {"type": "parked", "id": "c", "ts": "2026-11-23T10:30:00"},
+            {"type": "phone", "ts": "2026-11-23T10:40:00"},
+            {"type": "parked", "id": "old", "ts": "2026-11-22T10:30:00"},
+        ]
+        log.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        self.assertIn("Parked 3 ideas for later · 1 phone pull", self.coach.recap())
+        log.write_text(json.dumps({"type": "parked", "id": "a", "ts": "2026-11-23T10:10:00"}) + "\n")
+        text = self.coach.recap()
+        self.assertIn("no sessions today", text)
+        self.assertIn("Parked 1 idea for later", text)
+
 
 class AIClient(unittest.TestCase):
     def setUp(self):
@@ -205,8 +223,8 @@ class PromptAndApply(unittest.TestCase):
         (Path(self.tmp.name) / "todos.json").write_text(json.dumps(doc))
         (Path(self.tmp.name) / "tasks.json").write_text(json.dumps({"tasks": [{"id": "t1", "title": "Pset", "effort": 3}]}))
         p = self.coach.plan_context("plan my day", "today")["prompt"]
-        self.assertIn("ENERGY TODAY", p)
-        self.assertIn("no session over 25 minutes", p)
+        self.assertNotIn("ENERGY TODAY", p)   # 3.1: an old saved level is ignored
+        self.assertIn("Chunks of 30-45 minutes", p)
         self.assertIn("hardest first", p)
         self.assertIn('"difficulty": "hard"', p)
 
@@ -230,3 +248,96 @@ class PromptAndApply(unittest.TestCase):
         ctx = self.coach.plan_context("x", "today")
         with self.assertRaises(Exception):
             self.coach.apply_plan(ctx, "x", {"nope": 1})
+
+
+class Timing(unittest.TestCase):
+    """The helper times the day the way the app does: the plan day after midnight, 5-minute marks, the same breaks,
+    and the same "Ignore today" keys. Its clock is frozen and its calendar is a file."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.coach = load(self.tmp.name, today="2026-12-09")
+        cal = self.dir / "calevents"
+        cal.write_text('#!/bin/sh\ncat "$(dirname "$0")/events$2.json" 2>/dev/null || echo "[]"\n')
+        cal.chmod(0o755)
+        self.coach.CALEVENTS = cal
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def at(self, now):
+        class Clock(dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(now.year, now.month, now.day, now.hour, now.minute)
+
+        class Day(dt.date):
+            @classmethod
+            def today(cls):
+                return cls(now.year, now.month, now.day)
+        self.coach.dt = types.SimpleNamespace(datetime=Clock, date=Day, timedelta=dt.timedelta, time=dt.time)
+
+    def plan(self, items=(), cfg=None, events=(), **doc):
+        (self.dir / "config.json").write_text(json.dumps(cfg or {"day_end": "23:30"}))
+        (self.dir / "todos.json").write_text(json.dumps({"date": "2026-12-09", "items": list(items), **doc}))
+        (self.dir / "events0.json").write_text(json.dumps([{"title": t, "start": a, "end": b, "allDay": False} for t, a, b in events]))
+
+    def test_ignore_today_matches_the_apps_titles(self):
+        # The app trims titles and calls an untitled event "Event": its keys are "Gym|15:45" and "Event|17:00".
+        self.plan(events=[("Gym ", "2026-12-09T15:45:00", "2026-12-09T16:45:00"), (None, "2026-12-09T17:00:00", "2026-12-09T18:00:00")],
+                  skip_events=["Gym|15:45", "Event|17:00"])
+        self.at(dt.datetime(2026, 12, 9, 15, 30))
+        self.assertEqual(self.coach.calendar_events(), [])
+        self.assertEqual(self.coach.soonest_slot(60), "15:30")
+        self.assertEqual(self.coach.event_title({"title": "\tLab \n"}), "Lab \n")   # line breaks stay, as in Swift
+
+    def test_after_midnight_today_is_still_the_plan_day(self):
+        # The plan day 12-09 ended at 23:30: nothing fits at 00:30 or 03:59 (it used to say "04:00", on the old day).
+        self.plan()
+        for h, m in ((0, 30), (3, 59)):
+            self.at(dt.datetime(2026, 12, 10, h, m))
+            self.assertEqual(self.coach.soonest_slot(45), "")
+        self.assertEqual(self.coach.day_end_time({"day_end": "00:30"}), dt.datetime(2026, 12, 10, 0, 30))
+        self.plan(cfg={"day_end": "01:00"})
+        self.at(dt.datetime(2026, 12, 10, 0, 30))
+        self.assertEqual(self.coach.soonest_slot(20), "00:30")
+
+    def test_sessions_after_midnight_are_tonight(self):
+        d = dt.date(2026, 12, 9)
+        self.assertEqual(self.coach.busy_from([{"start": "00:10", "minutes": 45}], d, {})[0][0], dt.datetime(2026, 12, 10, 0, 10))
+        # 23:55 would run into tonight's 00:10-00:55 session, and after it there are only 25 minutes left.
+        self.plan([{"id": "x", "task": "late", "minutes": 45, "start": "00:10"}], cfg={"day_end": "01:30"})
+        self.at(dt.datetime(2026, 12, 9, 23, 55))
+        self.assertEqual(self.coach.soonest_slot(30), "")
+        # The plan card lists tonight's session after this afternoon's.
+        self.plan([{"id": "l", "task": "Late call", "minutes": 30, "start": "00:15"}, {"id": "a", "task": "Essay", "minutes": 30, "start": "15:00"}])
+        self.at(dt.datetime(2026, 12, 9, 14, 0))
+        text = self.coach.plan()
+        self.assertLess(text.index("Essay"), text.index("Late call"))
+
+    def test_soonest_starts_on_five_minute_marks(self):
+        self.plan([{"id": "a", "task": "a", "minutes": 45, "start": "09:00"}])   # 45 minutes and a 9-minute break: free at 09:54
+        self.at(dt.datetime(2026, 12, 9, 9, 0))
+        self.assertEqual(self.coach.soonest_slot(5), "09:55")
+
+    def test_prime_time_for_hard_or_missed_sessions(self):
+        # The app wrote today's best hours (5-9pm): a hard session's Soonest is there; an easy one's is now.
+        self.plan([{"id": "h", "task": "proof set", "minutes": 60, "effort": 3}, {"id": "m", "task": "reading", "minutes": 20, "missed": 1},
+                   {"id": "e", "task": "email", "minutes": 20, "effort": 1}])
+        (self.dir / "prime.json").write_text(json.dumps({"date": "2026-12-09", "from": 17, "to": 21}))
+        self.at(dt.datetime(2026, 12, 9, 12, 0))
+        self.assertEqual(self.coach.soonest_slot(60, "h"), "17:00")
+        self.assertEqual(self.coach.soonest_slot(20, "m"), "17:00")
+        self.assertEqual(self.coach.soonest_slot(20, "e"), "12:00")
+        self.at(dt.datetime(2026, 12, 9, 18, 0))   # inside the window already: just the soonest
+        self.assertEqual(self.coach.soonest_slot(60, "h"), "18:00")
+        (self.dir / "prime.json").write_text(json.dumps({"date": "2026-12-08", "from": 17, "to": 21}))   # yesterday's: ignored
+        self.at(dt.datetime(2026, 12, 9, 12, 0))
+        self.assertEqual(self.coach.soonest_slot(60, "h"), "12:00")
+        self.plan([{"id": "h", "task": "proof set", "minutes": 60, "effort": 3}], cfg={"day_end": "23:30", "prime_time": False})
+        (self.dir / "prime.json").write_text(json.dumps({"date": "2026-12-09", "from": 17, "to": 21}))
+        self.assertEqual(self.coach.soonest_slot(60, "h"), "12:00")
+
+    def test_breaks_round_halves_up_like_the_app(self):
+        self.assertEqual(self.coach.break_after({"break_ratio": 4}, 10), 3)   # 2.5: Swift rounds it up, round() made it 2
+        self.assertEqual(self.coach.break_after({"break_ratio": 6}, 45), 8)   # 7.5

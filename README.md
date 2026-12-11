@@ -29,7 +29,7 @@
   stats", "I have class till 4:30"): Apple Intelligence on your Mac (free and private), your Claude subscription, an
   API key, or a local model.
 - **Your week, planned from deadlines.** Add `physics midterm due thu 5h` to your to-do list and lockin spreads the
-  work over the days before it, lightest days first, up to the hours a day you choose. A test's work ends the day
+  work over the days before it, lightest days first, up to your usual day (worked out from your history). A test's work ends the day
   before it. It re-plans every morning, so what you miss moves forward instead of piling up.
 - **Daily habits.** Typing practice, a language, a workout: each gets its own streak, checked off with a tap or a
   session.
@@ -42,8 +42,8 @@
   Ignoring it counts as missed. Quitting lockin mid-session asks first and counts as broken. Streaks, a year of
   history, and an honest record: sessions kept, ended early and missed, mornings skipped, passes taken.
 - **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, a streak fire that changes color the
-  longer you keep it, and skins you unlock and equip. XP only comes from finished sessions and active minutes, so
-  starting one and walking away, idling or a mouse jiggler earns nothing.
+  longer you keep it, and skins you unlock and equip. XP comes from active minutes (even if you stop early), with a
+  bonus for finishing, so starting one and walking away, idling or a mouse jiggler earns nothing.
 
 <p align="center"><img src="docs/island.png" width="820" alt="A planned session coming up: a card drops out of the notch with Start, In 10 min and Not today"></p>
 <p align="center"><img src="docs/today.png" width="820" alt="Today: the week strip with deadlines, daily habits with streaks, and timed sessions with the apps each one allows"></p>

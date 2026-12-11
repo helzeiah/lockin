@@ -2,13 +2,17 @@
 # Builds lockin.app.
 #   ./app/build.sh             build for this Mac, install to ~/Applications, (re)start it
 #   ./app/build.sh --release   universal (Apple silicon + Intel) build in dist/, zipped for a GitHub release
+#   ./app/build.sh --dev       "lockin dev": its own bundle id, URL scheme (lockin-dev://) and data folder
+#                              (~/Library/Application Support/lockin-dev), so testing never touches your real stats
 # Optional: BUNDLE_ID=com.you.lockin, SIGN_ID="name of a code-signing certificate in your keychain".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 
-RELEASE=0
+RELEASE=0; DEV=0
 [[ "${1:-}" == "--release" ]] && RELEASE=1
+[[ "${1:-}" == "--dev" ]] && DEV=1
+NAME="lockin"; SCHEME="lockin"; DATA_KEY=""
 VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)}"
 VERSION="${VERSION:-1.0.0}"
 if [[ $RELEASE == 1 ]]; then
@@ -17,6 +21,11 @@ if [[ $RELEASE == 1 ]]; then
 else
   BUNDLE_ID="${BUNDLE_ID:-com.$(whoami | tr -cd 'a-zA-Z0-9-').lockin}"
   APP="$HOME/Applications/lockin.app"; ARCHS=("$(uname -m)")
+fi
+if [[ $DEV == 1 ]]; then
+  BUNDLE_ID="$BUNDLE_ID.dev"; NAME="lockin dev"; SCHEME="lockin-dev"
+  APP="$HOME/Applications/lockin dev.app"
+  DATA_KEY="<key>LockinDataFolder</key><string>lockin-dev</string>"
 fi
 MIN_OS=14.0
 rm -rf "$APP"
@@ -47,8 +56,9 @@ cat > "$APP/Contents/Info.plist" <<PL
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
 <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
-<key>CFBundleName</key><string>lockin</string>
-<key>CFBundleDisplayName</key><string>lockin</string>
+<key>CFBundleName</key><string>$NAME</string>
+<key>CFBundleDisplayName</key><string>$NAME</string>
+$DATA_KEY
 <key>CFBundleExecutable</key><string>lockin</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
@@ -60,7 +70,7 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>NSHumanReadableCopyright</key><string>MIT License. github.com/helzeiah/lockin</string>
 <key>NSSupportsAutomaticTermination</key><false/>
 <key>NSSupportsSuddenTermination</key><false/>
-<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>lockin</string><key>CFBundleURLSchemes</key><array><string>lockin</string></array></dict></array>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>lockin</string><key>CFBundleURLSchemes</key><array><string>$SCHEME</string></array></dict></array>
 <key>NSAppleEventsUsageDescription</key><string>lockin checks which tab is open in your browser and terminal so it can tell when you drift.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>lockin shows your events on your plan and offers to lock in when one starts. It never changes your calendar.</string>
 <key>NSCalendarsUsageDescription</key><string>lockin shows your events on your plan and offers to lock in when one starts. It never changes your calendar.</string>
@@ -85,7 +95,7 @@ fi
 
 # Quit the running copy, and the old Focus.app from before the rename (matched by path, never by name alone).
 pkill -f "^$APP/Contents/MacOS/lockin" 2>/dev/null || true
-pkill -f "^$HOME/Applications/Focus.app/Contents/MacOS/Focus" 2>/dev/null || true
+[[ $DEV == 1 ]] || pkill -f "^$HOME/Applications/Focus.app/Contents/MacOS/Focus" 2>/dev/null || true
 sleep 0.5
 open -g "$APP"
 echo "built and started $APP (v$VERSION)"

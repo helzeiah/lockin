@@ -13,17 +13,39 @@ extension Engine {
         if WeekPlanner.signature(d.tasks) != before { scheduleWeekPlan() }
     }
 
-    /// Sessions finished elsewhere (a session's timer, the AI planner) tick their list task off too.
+    /// Sessions ticked off or taken back elsewhere (the AI planner) count the same as by hand (see TaskList.tick), each
+    /// once: a list task remembers what each of its sessions counted (`credited`), so a task you opened again isn't
+    /// finished again by a session that was already ticked off. The first look after launch adds no minutes for what's
+    /// already ticked off, since an earlier version may have counted them.
     func syncListFromPlan(_ d: TodoDoc) {
         var list = TaskListDoc.load()   // also picks up yesterday's leftovers, which the rollover just added
-        // Only whole sessions finish a task; the week planner's pieces of one don't.
-        let finished = Set((d.items + (d.tomorrow ?? [])).filter { $0.isDone && !$0.isAuto && $0.part == nil && $0.full == nil }.compactMap(\.task_id))
-        var changed = false
-        for i in list.tasks.indices where finished.contains(list.tasks[i].id) && !list.tasks[i].isDone {
-            list.tasks[i].done = today(); changed = true
+        let signature = WeekPlanner.signature(list.tasks), first = !Engine.listSynced
+        Engine.listSynced = true
+        var plan = d, changed = false, dropped = false
+        for (_, s) in d.week {
+            guard let tid = s.task_id, let i = list.tasks.firstIndex(where: { $0.id == tid }) else { continue }
+            let counted = list.tasks[i].credited?[s.id] != nil
+            if s.isDone, !counted {
+                dropped = TaskList.tick(s, done: true, minutes: first ? 0 : s.left, tasks: &list.tasks, plan: &plan, keep: block?.todoId) || dropped
+                changed = true
+            } else if !s.isDone, counted {
+                TaskList.tick(s, done: false, minutes: 0, tasks: &list.tasks, plan: &plan, keep: block?.todoId)
+                changed = true
+            }
         }
         if changed { list.save() }
         listTasks = list.tasks
+        if dropped { plan.save(); todos = plan.items; tomorrow = plan.tomorrow ?? []; later = plan.later ?? [:] }
+        if WeekPlanner.signature(list.tasks) != signature { scheduleWeekPlan() }
+    }
+    private static var listSynced = false
+
+    /// A session of a list task ticked off or taken back here (see TaskList.tick), `minutes` counting as worked.
+    func tickList(_ s: Todo, done: Bool, minutes: Int) {
+        guard s.task_id != nil else { return }
+        var plan = TodoDoc.load(), dropped = false
+        editList { dropped = TaskList.tick(s, done: done, minutes: minutes, tasks: &$0, plan: &plan, keep: block?.todoId) }
+        if dropped { plan.save() }
     }
 
     /// Adds what you typed or pasted (see TaskList.parse), newest on top, with `effort` where you didn't type one.
@@ -45,38 +67,60 @@ extension Engine {
 
     func deleteListTask(_ id: String) { editList { $0.removeAll { $0.id == id } } }
 
-    /// Finishing a task (or taking that back). Its sessions on today's and tomorrow's plan follow (`plan`).
+    /// Finishing a task, or taking that back. Finished, its open sessions come off the plan, every day this week (not
+    /// the running one; `plan: false` leaves them). Taken back, nothing else changes: what you worked on it still counts,
+    /// and sessions you ticked off stay ticked off.
     func setListDone(_ id: String, _ done: Bool, plan: Bool = true) {
         updateListTask(id) { $0.done = done ? today() : nil }
-        guard plan else { return }
-        for t in todos + tomorrow where t.task_id == id && t.isDone != done && (!done || !t.isAuto || t.id == block?.todoId) { setDone(t.id, done) }
+        guard done, plan else { return }
+        var d = TodoDoc.load()
+        if TaskList.dropOpen(id, from: &d, keep: block?.todoId) { d.save(); reloadTodos() }
     }
 
-    /// Puts list tasks on a day's plan, then arranges the day (see arrangeDay). Their apps come from their words, the
-    /// same as anything you type in. With a level set, a task the AI broke into steps becomes pieces made of them.
+    /// The list tasks already planned, for planning `day`: an open session of it anywhere this week, other than the week
+    /// planner's on other days (planning it for `day` is one more sitting before those). A session already ticked off
+    /// doesn't count: there's more to do or the task would be finished.
+    func plannedTasks(for day: PlanDay) -> Set<String> {
+        Set(PlanDay.week.flatMap { d in list(d).filter { !$0.isDone && (!$0.isAuto || d == day) } }.compactMap(\.task_id))
+    }
+
+    /// Puts list tasks on a day's plan, one sitting each (see ListTask.sitting), then arranges the day (see arrangeDay):
+    /// today's get the soonest open time. One that's already planned (see plannedTasks) is passed over. Their apps come
+    /// from their words, the same as anything you type in.
     func planFromList(_ tasks: [ListTask], day: PlanDay) {
-        let fresh = tasks.filter { t in !t.isDone && !list(day).contains { $0.task_id == t.id } }
-        guard !fresh.isEmpty else { return }
-        let cfg = self.cfg, level = level(day)
+        let planned = plannedTasks(for: day)
+        let fresh = tasks.filter { !$0.isDone && !planned.contains($0.id) }
+        let already = tasks.filter { !$0.isDone && planned.contains($0.id) }
+        guard !fresh.isEmpty else {
+            if let t = already.first { showPlanNote(already.count == 1 ? "\u{201C}\(t.title)\u{201D} is already on your plan" : "They're already on your plan") }
+            return
+        }
+        let cfg = self.cfg
         planning = true
         Task.detached(priority: .userInitiated) {
             let history = TaskMatch.history()
-            var added: [Todo] = []
-            for t in fresh {
+            // Today's start as "00:00" so arrangeDay times them after what's planned (see TodoDoc.retimed); one that
+            // doesn't fit, or a night after midnight when nothing gets timed, is left for any time.
+            let added = fresh.map { t -> Todo in
                 let match = TaskMatch.apps(for: t.title, cfg: cfg, history: history)
-                let item = Todo(id: Todo.newId(), task: t.title, block: match.rule ?? "", minutes: t.length, start: "",
-                                apps: match.apps, task_id: t.id, effort: t.effort)
-                added.append(item)   // arrangeDay fits it to the day's energy
+                return Todo(id: Todo.newId(), task: t.title, block: match.rule ?? "", minutes: t.sitting, start: day == .today ? "00:00" : "",
+                            apps: match.apps, task_id: t.id, effort: t.effort)
             }
-            let pieces = added
             await MainActor.run {
                 var d = TodoDoc.load()
-                d.edit(day) { $0 += pieces }
+                d.edit(day) { $0 += added }
                 d.save(); self.reloadTodos()
-                self.arrangeDay(day)
+                self.arrangeDay(day)   // fits them to the day's energy
+                let ids = Set(added.map(\.id))
+                func placeholder(_ t: Todo) -> Bool { ids.contains(t.id) && t.start == "00:00" }
+                var after = TodoDoc.load()
+                if after.list(day).contains(where: placeholder) {
+                    after.edit(day) { for i in $0.indices where placeholder($0[i]) { $0[i].start = "" } }
+                    after.save(); self.reloadTodos()
+                }
                 self.planning = false
                 self.showPlanNote("Added \(fresh.count) from your to-do list" + (day == .today ? "" : " to \(day.phrase)")
-                                  )
+                                  + (already.isEmpty ? "" : " · \(already.count) already planned"))
             }
         }
     }
@@ -92,7 +136,7 @@ extension Engine {
         var list = d.list(day)
         let keep = day == .today ? block?.todoId : nil
         let level = level(day)
-        list = recut && level != nil ? TodoDoc.recut(list, level!, keep: keep) : TodoDoc.fit(list, level, keep: keep)
+        list = recut && level != nil ? TodoDoc.recut(list, level!, keep: keep) : TodoDoc.fit(list, level, keep: keep, sweet: cfg.sweet_spot ?? true)
         if reorder {
             let due = Dictionary(listTasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
             let offset = day.offset
@@ -185,7 +229,8 @@ extension Engine {
             sendToPlanner("Plan \(day == .today ? "the rest of today" : "tomorrow") from my to-do list: fill the free time with what matters most, hardest first.", day: day)
             return
         }
-        let picks = TaskList.fill(listTasks, planned: Set(list(day).compactMap(\.task_id)), minutes: freeMinutes(day), breakAfter: cfg.breakAfter)
+        let cap = level(day) == .small ? Commitment.lowCap : ListTask.maxSitting   // what arrangeDay will cut each to
+        let picks = TaskList.fill(listTasks, planned: plannedTasks(for: day), minutes: freeMinutes(day), breakAfter: cfg.breakAfter, cap: cap)
         if picks.isEmpty {
             showPlanNote(listTasks.contains { !$0.isDone } ? "Your day's already full" : "Your to-do list is empty")
             return
@@ -200,18 +245,29 @@ extension Engine {
         let first = (cfg.active_hours ?? [8, 23])[0]
         let start = day == .today ? planAnchor : (Calendar.current.date(bySettingHour: first, minute: 0, second: 0, of: now) ?? now)
         guard end > start else { return 0 }
-        var free = end.timeIntervalSince(start) / 60
-        for (a, b) in busy { free -= max(0, min(b, end).timeIntervalSince(max(a, start)) / 60) }
+        var free = Engine.freeMinutes(from: start, to: end, busy: busy)
         for t in list(day) where !t.isDone && t.id != block?.todoId { free -= Double(t.left + cfg.breakAfter(t.left)) }
         return max(0, Int(free))
     }
 
-    /// Locks in on a list task right now: its session on today's plan, else a new one starting now.
+    /// The minutes from `start` to `end` outside `busy`: time two events overlap on is only taken once.
+    nonisolated static func freeMinutes(from start: Date, to end: Date, busy: [(Date, Date)]) -> Double {
+        var free = 0.0, cursor = start
+        for (a, b) in busy.map({ (max($0.0, start), min($0.1, end)) }).filter({ $0.0 < $0.1 }).sorted(by: { $0.0 < $1.0 }) {
+            if a > cursor { free += a.timeIntervalSince(cursor) }
+            cursor = max(cursor, b)
+        }
+        return (free + max(0, end.timeIntervalSince(cursor))) / 60
+    }
+
+    /// Locks in on a list task right now: its session on today's plan, else a new one starting now, one sitting long
+    /// (see ListTask.sitting) and cut to the day's energy.
     func startFromList(_ t: ListTask) {
         if let p = todos.first(where: { $0.task_id == t.id && !$0.isDone }) { startTodo(p); return }
         let match = TaskMatch.apps(for: t.title, cfg: cfg)
-        let item = Todo(id: Todo.newId(), task: t.title, block: match.rule ?? "", minutes: t.length, start: hhmm(Date()),
-                        apps: match.apps, task_id: t.id)
+        let sitting = Todo(id: Todo.newId(), task: t.title, block: match.rule ?? "", minutes: t.sitting, start: hhmm(Date()),
+                           apps: match.apps, task_id: t.id, effort: t.effort)
+        let item = TodoDoc.fit([sitting], level(.today), sweet: cfg.sweet_spot ?? true).first ?? sitting
         var d = TodoDoc.load()
         d.items.append(item); d.sortItems(); d.save(); reloadTodos()
         startTodo(item)

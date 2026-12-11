@@ -15,45 +15,90 @@ struct StatsDay: Identifiable, Hashable {
 struct Stats {
     static let dayStartsAt = 4          // a session that ends before 4am counts for the night before
     var days: [Date: Int] = [:]         // focused minutes by day
-    var kept: [Date: Int] = [:]         // sessions that ran to the end
+    var kept: [Date: Int] = [:]         // sessions that ran to the end (see Stats.kept)
     var endedEarly: [Date: Int] = [:]   // sessions stopped early (or by quitting lockin)
     var skips: [Date: Int] = [:]        // mornings skipped on the morning screen
     var passes: [Date: Int] = [:]       // "Give me 5 min" taken
     var missed: [Date: Int] = [:]       // planned sessions whose time came and went without an answer, or skipped
     var byBlock: [(name: String, minutes: Int)] = []
     var first: Date?
-    var goal: Int = 25                  // minutes for a day to count toward the streak
+    var goal: Int = 25                  // the daily goal (its +25 XP, the ring, days this week)
     var weekGoal: Int = 5               // counted days wanted per week
+    var streakMin: Int = 25             // minutes for a day to keep the streak (or one kept session; see Streaks.swift)
+    var travel = Set<Date>()            // travel days: no misses, the streak is frozen
+    var restarts: [Date: Int] = [:]     // stops in a session's first 2 minutes (once a session): not quits
+    var gatePlanned: [Date: Int] = [:]  // sessions planned when the morning screen was passed
+    var planTouched: [Date: Set<String>] = [:]   // plan items started that day
+    var planKept: [Date: Set<String>] = [:]      // plan items kept that day
 
-    static func load(goal: Int = 25, weekGoal: Int = 5, live: ActiveBlock? = nil, now: Date = Date()) -> Stats {
+    /// Log timestamps, read the way they're written whatever the region and calendar settings (a Buddhist or 12-hour
+    /// setting otherwise misreads every line, and Stats shows nothing).
+    static let logTime: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        return f
+    }()
+
+    /// One definition of a kept session, for Stats, XP and the recap: it finished its planned length (the timer ran
+    /// out, or "Done" once it had). Ending early doesn't keep it, and nor does "Finished" before its time was up. Lines
+    /// from before v2 (no "v") keep the rule they were logged under, completed, so past days read the same.
+    static func kept(_ e: [String: Any]) -> Bool {
+        e["completed"] as? Bool == true && (e["v"] == nil || e["how"] as? String != "finished")
+    }
+
+    /// A session's focused minutes by the plan day they were done on: its "days" (paused overnight, or across 4am) if
+    /// they add up, else all of them on the day it ended.
+    static func split(_ e: [String: Any], at ts: Date) -> [(day: Date, minutes: Int)] {
+        let m = e["focused_min"] as? Int ?? 0
+        if let days = e["days"] as? [String: Any] {
+            let parts = days.compactMap { k, v in DateFormatter.ymd.date(from: k).flatMap { d in (v as? Int).map { (Calendar.current.startOfDay(for: d), $0) } } }
+            if parts.count == days.count, parts.reduce(0, { $0 + $1.1 }) == m { return parts.map { (day: $0.0, minutes: $0.1) } }
+        }
+        return [(day(of: ts), m)]
+    }
+
+    static func load(goal: Int = 25, weekGoal: Int = 5, live: ActiveBlock? = nil, now: Date = Date(), streakMin: Int? = nil) -> Stats {
         var s = Stats(goal: goal, weekGoal: weekGoal)
+        s.streakMin = streakMin ?? Config.load()?.streak_min ?? 25
         var blocks: [String: Int] = [:]
-        let parse = DateFormatter(); parse.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        if let text = try? String(contentsOf: Paths.log, encoding: .utf8) {
-            for line in text.split(separator: "\n") {
-                guard line.contains("\"block_end\"") || line.contains("\"gate_skipped\"") || line.contains("\"pass\"") || line.contains("\"missed\""),
-                      let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                      let ts = (obj["ts"] as? String).flatMap(parse.date(from:)) else { continue }
-                let d = Stats.day(of: ts)
-                switch obj["type"] as? String {
-                case "block_end":
-                    if obj["sig"] != nil && !Integrity.valid(obj) { continue }   // edited by hand: doesn't count
-                    let m = (obj["focused_min"] as? Int) ?? 0
-                    s.add(m, at: ts)
-                    if m > 0 { blocks[(obj["name"] as? String) ?? "Other", default: 0] += m }
-                    if obj["completed"] as? Bool == true { s.kept[d, default: 0] += 1 }
-                    else if obj["how"] as? String != "replaced" { s.endedEarly[d, default: 0] += 1 }
-                case "gate_skipped": s.skips[d, default: 0] += 1
-                case "pass": s.passes[d, default: 0] += 1
-                case "missed": s.missed[d, default: 0] += 1
-                default: break
+        Integrity.prepare()   // a key reset is logged before the log is read
+        let text = (try? String(contentsOf: Paths.log, encoding: .utf8)) ?? ""
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        // Sessions from before lockin signed them have no signature and still count. One without, after the first
+        // signed session (or dated well after it: log times are local, so a day and a half allows for a time-zone
+        // change), was added by hand. Ones signed with a key since lost count if a key reset vouched for them.
+        let firstSigned = lines.firstIndex { $0.contains("\"block_end\"") && $0.contains("\"sig\"") }
+        let signedSince = (firstSigned.flatMap { (try? JSONSerialization.jsonObject(with: Data(lines[$0].utf8))) as? [String: Any] }?["ts"] as? String)
+            .flatMap(Stats.logTime.date(from:))
+        let vouched = Integrity.vouched(text)
+        var seen = Set<String>(), offset = 0, keys = Set<String>()
+        for (i, line) in lines.enumerated() {
+            defer { offset += line.utf8.count + 1 }
+            guard line.contains("\"block_end\"") || line.contains("\"gate_skipped\"") || line.contains("\"pass\"") || line.contains("\"missed\"")
+                    || line.contains("\"block_restart\"") || line.contains("\"gate_passed\"") || line.contains("\"travel\""),
+                  let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  let ts = (obj["ts"] as? String).flatMap(Stats.logTime.date(from:)) else { continue }
+            keys.insert(Stats.lineKey(obj))
+            if obj["type"] as? String == "block_end" {
+                if let sig = obj["sig"] as? String {   // edited by hand: doesn't count; a copy of a line counts once
+                    guard Integrity.valid(obj) || offset + line.utf8.count <= vouched, seen.insert(sig).inserted else { continue }
+                } else {
+                    guard firstSigned.map({ i < $0 && signedSince.map { ts <= $0.addingTimeInterval(36 * 3600) } ?? true }) ?? true,
+                          seen.insert(String(line)).inserted else { continue }
                 }
             }
+            s.tally(obj, ts: ts, blocks: &blocks)
         }
-        // the block running right now counts toward today as it goes
+        // Archived logs (backups from before upgrades): what the live log doesn't have, once (see LogArchive).
+        s.addArchives(skip: keys, signedSince: signedSince, blocks: &blocks)
+        s.dropTravelMisses()
+        // The block running right now counts as it goes, the same way it'll be logged (by the day it was done on).
         if let b = live, b.kind == "focus" {
-            let m = b.tracked ? b.countedMinutes : max(0, Int((now.timeIntervalSince1970 - b.started - b.offSeconds) / 60))
-            if m > 0 { s.add(m, at: now); blocks[b.name, default: 0] += m }
+            let byDay = b.minutesByDay(at: now.timeIntervalSince1970, today: DateFormatter.ymd.string(from: Stats.day(of: now)))
+            for (k, m) in byDay where m > 0 { s.add(m, day: DateFormatter.ymd.date(from: k).map { Calendar.current.startOfDay(for: $0) } ?? Stats.day(of: now)) }
+            let m = byDay.values.reduce(0, +)
+            if m > 0 { blocks[b.name, default: 0] += m }
         }
         // The same task typed differently ("Formal typing practice" / "formal typing practice ") counts as one, shown
         // with its capital first letter. "Focus" (a session with no task) reads as "No task".
@@ -74,8 +119,7 @@ struct Stats {
     }
     static var today: Date { day(of: Date()) }
 
-    private mutating func add(_ m: Int, at t: Date) {
-        let d = Stats.day(of: t)
+    mutating func add(_ m: Int, day d: Date) {
         days[d, default: 0] += m
         if first == nil || d < first! { first = d }
     }
@@ -100,24 +144,9 @@ struct Stats {
     var total: Int { days.values.reduce(0, +) }
     var todayMinutes: Int { minutes(Stats.today) }
 
-    /// Days in a row that reached the goal. Today doesn't break it until it's over.
-    var streak: Int {
-        let cal = Calendar.current
-        var d = counts(Stats.today) ? Stats.today : cal.date(byAdding: .day, value: -1, to: Stats.today)!
-        var n = 0
-        while counts(d) { n += 1; d = cal.date(byAdding: .day, value: -1, to: d)! }
-        return n
-    }
-    var best: Int {
-        guard let f = first else { return 0 }
-        let cal = Calendar.current
-        var d = f, run = 0, best = 0
-        while d <= Stats.today {
-            if counts(d) { run += 1; best = max(best, run) } else { run = 0 }
-            d = cal.date(byAdding: .day, value: 1, to: d)!
-        }
-        return best
-    }
+    /// The streak, never-miss-twice (see Streaks.swift). Today doesn't break it until it's over.
+    var streak: Int { streakState.current }
+    var best: Int { streakState.best }
     /// The last `n` days, oldest first, ending today.
     func last(_ n: Int) -> [StatsDay] {
         let cal = Calendar.current
@@ -364,7 +393,7 @@ struct StatsView: View {
     }
 
     private func reload() {
-        stats = Stats.load(goal: e.cfg.stats_goal ?? 25, weekGoal: e.cfg.stats_week_goal ?? 5, live: e.block)
+        stats = e.stats()
         rewards = e.rewards()
     }
 
@@ -378,14 +407,16 @@ struct StatsView: View {
     }
 
     /// Kept vs. ended early, skipped mornings and passes this week: the honest part.
-    private var record: some View {
+    @ViewBuilder private var record: some View {
         HStack(spacing: 10) {
             recordItem("\(stats.weekKept)", "kept", icon: "checkmark.circle.fill", tint: Theme.accent)
             recordItem("\(stats.weekEndedEarly)", "ended early", icon: "stop.circle.fill", tint: stats.weekEndedEarly > 0 ? Theme.danger : .secondary)
             recordItem("\(stats.weekMissed)", stats.weekMissed == 1 ? "session missed" : "sessions missed", icon: "xmark.circle.fill", tint: stats.weekMissed > 0 ? Theme.danger : .secondary)
             recordItem("\(stats.weekSkips)", stats.weekSkips == 1 ? "morning skipped" : "mornings skipped", icon: "sunrise.fill", tint: stats.weekSkips > 0 ? Theme.flame : .secondary)
             recordItem("\(stats.weekPasses)", stats.weekPasses == 1 ? "pass taken" : "passes taken", icon: "hourglass", tint: .secondary)
+            recordItem("\(stats.weekRestarts)", stats.weekRestarts == 1 ? "restart" : "restarts", icon: "arrow.counterclockwise.circle.fill", tint: .secondary)
         }
+        if let line = stats.plannedVsKeptLine { Text(line).font(.system(size: 12)).foregroundStyle(.secondary) }
     }
     private func recordItem(_ value: String, _ label: String, icon: String, tint: Color) -> some View {
         HStack(spacing: 8) {
@@ -404,7 +435,7 @@ struct StatsView: View {
     private func tile(_ value: String, _ label: String, icon: String? = nil, accent: Bool) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
-                if icon != nil { StreakFire(streak: stats.streak, size: 20) }
+                if icon != nil { StreakFire(streak: stats.streak, size: 20, freezes: stats.freezes) }
                 Text(value).font(Theme.number(22)).monospacedDigit()
                     .foregroundStyle(accent ? Theme.accent : .primary)
             }

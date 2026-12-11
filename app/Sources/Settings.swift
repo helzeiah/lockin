@@ -5,100 +5,161 @@ import ServiceManagement
 import SwiftUI
 
 // Setup pages for the main window. Edits config.json in place: each save re-reads the file and writes only the keys
-// these pages own, so repeating sessions and calendar choices made elsewhere are never overwritten.
+// edited on these pages, so repeating sessions, calendar choices and settings changed elsewhere (setup, the morning
+// screen) are never overwritten.
 @MainActor
 enum SettingsWindow {
     static func open(_ tab: PlannerTab = .blocking) { Planner.shared.open(tab: tab) }
 }
 
 final class SettingsModel: ObservableObject {
-    @Published var driftSeconds: Double
-    @Published var renudgeSeconds: Double
-    @Published var breakMinutes: Int
-    @Published var breakRatio: Int             // the session ÷ this; 0 = always breakMinutes
-    @Published var macAwayMinutes: Double
-    @Published var morningHour: Int
-    @Published var recapAt: Date
-    @Published var dayEnd: Date
-    @Published var idleNudgeMinutes: Double
-    @Published var activeFrom: Int
-    @Published var activeTo: Int
-    @Published var distractingSites: [String]
-    @Published var distractingApps: [String]
-    @Published var alwaysOkApps: [String]
-    @Published var blocks: [Preset]
-    @Published var blocking: String
-    @Published var coverSound: Bool
-    @Published var sounds: Bool
-    @Published var checkIns: Bool
-    @Published var statsGoal: Int
-    @Published var weekGoal: Int
-    @Published var streakReminderOn: Bool
-    @Published var streakReminderAt: Date
-    @Published var lockinApps: [String]
-    @Published var morningGate: Bool
-    @Published var earnFreeTime: Bool
-    @Published var freePasses: Int
-    @Published var autoStart: Bool
-    @Published var weekPlan: Bool
-    @Published var askDayShape: Bool
-    @Published var earnUntil: String
-    @Published var calendarAsk: Bool
-    @Published var aiProvider: String
-    @Published var aiModel: String
-    @Published var aiBaseURL: String
-    @Published var aboutMe: String
+    @Published var driftSeconds: Double = 30
+    @Published var renudgeSeconds: Double = 120
+    @Published var breakMinutes = 5
+    @Published var breakRatio = 5              // the session ÷ this; 0 = always breakMinutes
+    @Published var macAwayMinutes: Double = 3
+    @Published var morningHour = 5
+    @Published var recapAt = Date()
+    @Published var dayEnd = Date()
+    @Published var idleNudgeMinutes: Double = 40
+    @Published var activeFrom = 8
+    @Published var activeTo = 23
+    @Published var distractingSites: [String] = []
+    @Published var distractingApps: [String] = []
+    @Published var alwaysOkApps: [String] = []
+    @Published var blocks: [Preset] = []
+    @Published var blocking = "hard"
+    @Published var coverSound = true
+    @Published var sounds = true
+    @Published var checkIns = true
+    @Published var statsGoal = 25
+    @Published var streakMin = 25
+    @Published var homeTZ = ""
+    @Published var weekGoal = 5
+    @Published var streakReminderOn = true
+    @Published var streakReminderAt = Date()
+    @Published var lockinApps: [String] = []
+    @Published var morningGate = true
+    @Published var weeklyReset = true
+    @Published var xpStakes = false
+    @Published var earnFreeTime = true
+    @Published var freePasses = 3
+    @Published var autoStart = true
+    @Published var weekPlan = true
+    @Published var askDayShape = false
+    @Published var earnUntil = "goal"
+    @Published var calendarAsk = true
+    @Published var askRecurring = false
+    @Published var learnApps = true
+    @Published var resumeSpot = true
+    @Published var relaunchGuard = true
+    @Published var menuCountdown = true
+    @Published var aiProvider = ""
+    @Published var aiModel = ""
+    @Published var aiBaseURL = ""
+    @Published var aboutMe = ""
     @Published var apiKeyDraft = ""
-    @Published var hasKey = Keychain.get() != nil
+    @Published var hasKey = false
     @Published var testResult: (ok: Bool, text: String)?
     @Published var testing = false
     private var saving = false
     private var autosave: AnyCancellable?
+    private var keySave: AnyCancellable?
+    /// Each key's value as config.json had it when this model last read or wrote it. A save writes only the keys edited
+    /// here since, so a model that's been open a while (the window's lives as long as the app) never puts back a
+    /// setting changed elsewhere meanwhile: setup, the morning screen's "Don't ask again".
+    private var baseline: [String: Any] = [:]
 
     init() {
-        let raw = (try? JSONSerialization.jsonObject(with: Data(contentsOf: Paths.config))) as? [String: Any] ?? [:]
-        let c = Config.load() ?? .empty
-        driftSeconds = c.drift_seconds ?? 30
-        renudgeSeconds = c.renudge_seconds ?? 120
-        breakMinutes = c.break_minutes ?? 5
-        breakRatio = c.breakRatio
-        macAwayMinutes = (c.mac_away_seconds ?? 180) / 60
-        morningHour = c.morning_hour ?? 5
-        recapAt = SettingsModel.time(c.recap_at ?? "21:00")
-        dayEnd = SettingsModel.time(raw["day_end"] as? String ?? "23:30")
-        idleNudgeMinutes = c.idle_nudge_minutes ?? 40
-        activeFrom = c.active_hours?.first ?? 8
-        activeTo = c.active_hours?.last ?? 23
-        // one list in the UI: everything distracting gets covered
-        distractingSites = c.block_sites + c.distractions.sites.filter { !c.block_sites.contains($0) }
-        distractingApps = c.distractions.apps
-        alwaysOkApps = c.always_ok_apps ?? []
-        blocks = c.blocks
-        blocking = (c.blocking ?? "hard") == "hard" ? "hard" : "cover"
-        coverSound = c.cover_sound ?? true
-        sounds = c.sounds ?? true
-        checkIns = c.check_ins ?? true
-        statsGoal = c.stats_goal ?? 25
-        weekGoal = c.stats_week_goal ?? 5
-        streakReminderOn = !(c.streak_reminder ?? "20:00").isEmpty
-        streakReminderAt = SettingsModel.time((c.streak_reminder ?? "").isEmpty ? "20:00" : c.streak_reminder!)
-        lockinApps = c.lockin_apps ?? []
-        morningGate = c.morning_gate ?? true
-        earnFreeTime = c.earn_free_time ?? true
-        freePasses = c.free_passes ?? 3
-        autoStart = c.auto_start ?? true
-        weekPlan = c.week_plan ?? true
-        askDayShape = c.ask_day_shape ?? true
-        earnUntil = c.earn_until ?? "plan"
-        calendarAsk = (c.calendar_mode ?? "ask") != "off"
-        let ai = raw["ai"] as? [String: Any] ?? [:]
-        aiProvider = (ai["provider"] as? String).map { $0 == "none" ? "" : $0 } ?? ""
-        aiModel = ai["model"] as? String ?? ""
-        aiBaseURL = ai["base_url"] as? String ?? ""
-        aboutMe = raw["about_me"] as? String ?? ""
+        load()
+        baseline = values()
+        hasKey = Keychain.get() != nil
         // Changes save themselves a moment after you stop editing. No Save button.
         autosave = objectWillChange.debounce(for: .seconds(0.6), scheduler: RunLoop.main)
             .sink { [weak self] _ in self?.save(includeKey: false) }
+        // So does a pasted API key, once the field rests. Only a paste (several characters arriving at once): one typed
+        // by hand waits for Return or for leaving the page, so a pause halfway never saves half a key.
+        keySave = $apiKeyDraft.scan(("", false)) { last, k in (k, k.count > last.0.count + 1) }
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)
+            .sink { [weak self] k, pasted in
+                if pasted, !k.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { self?.save() }
+            }
+    }
+
+    /// Just a read of config.json, for reload() to compare with.
+    private init(fileOnly: Void) { load() }
+
+    /// Reads the settings these pages own from config.json: all of them, or only the fields behind `keys`.
+    private func load(only keys: Set<String>? = nil) {
+        let raw = (try? JSONSerialization.jsonObject(with: Data(contentsOf: Paths.config))) as? [String: Any] ?? [:]
+        let c = Config.load() ?? .empty
+        func has(_ k: String...) -> Bool { keys.map { ks in k.contains(where: ks.contains) } ?? true }
+        if has("drift_seconds") { driftSeconds = c.drift_seconds ?? 30 }
+        if has("renudge_seconds") { renudgeSeconds = c.renudge_seconds ?? 120 }
+        if has("break_minutes") { breakMinutes = c.break_minutes ?? 5 }
+        if has("break_ratio") { breakRatio = c.breakRatio }
+        if has("mac_away_seconds") { macAwayMinutes = (c.mac_away_seconds ?? 180) / 60 }
+        if has("morning_hour") { morningHour = c.morning_hour ?? 5 }
+        if has("recap_at") { recapAt = SettingsModel.time(c.recap_at ?? "21:00") }
+        if has("day_end") { dayEnd = SettingsModel.time(raw["day_end"] as? String ?? "23:30") }
+        if has("idle_nudge_minutes") { idleNudgeMinutes = c.idle_nudge_minutes ?? 40 }
+        if has("active_hours") { activeFrom = c.active_hours?.first ?? 8; activeTo = c.active_hours?.last ?? 23 }
+        // one list in the UI: everything distracting gets covered
+        if has("block_sites", "distractions") { distractingSites = c.block_sites + c.distractions.sites.filter { !c.block_sites.contains($0) } }
+        if has("distractions") { distractingApps = c.distractions.apps }
+        if has("always_ok_apps") { alwaysOkApps = c.always_ok_apps ?? [] }
+        if has("blocks") { blocks = c.blocks }
+        if has("blocking") { blocking = (c.blocking ?? "hard") == "hard" ? "hard" : "cover" }
+        if has("cover_sound") { coverSound = c.cover_sound ?? true }
+        if has("sounds") { sounds = c.sounds ?? true }
+        if has("check_ins") { checkIns = c.check_ins ?? true }
+        if has("stats_goal") { statsGoal = c.stats_goal ?? 25 }
+        if has("streak_min") { streakMin = c.streak_min ?? 25 }
+        if has("home_tz") { homeTZ = c.home_tz ?? "" }
+        if has("stats_week_goal") { weekGoal = c.stats_week_goal ?? 5 }
+        if has("streak_reminder") {
+            streakReminderOn = !(c.streak_reminder ?? "20:00").isEmpty
+            streakReminderAt = SettingsModel.time((c.streak_reminder ?? "").isEmpty ? "20:00" : c.streak_reminder!)
+        }
+        if has("lockin_apps") { lockinApps = c.lockin_apps ?? [] }
+        if has("morning_gate") { morningGate = c.morning_gate ?? true }
+        if has("weekly_reset") { weeklyReset = c.weekly_reset ?? true }
+        if has("xp_stakes") { xpStakes = c.xp_stakes ?? false }
+        if has("earn_free_time") { earnFreeTime = c.earn_free_time ?? true }
+        if has("free_passes") { freePasses = c.free_passes ?? 3 }
+        if has("auto_start") { autoStart = c.auto_start ?? true }
+        if has("week_plan") { weekPlan = c.week_plan ?? true }
+        if has("ask_day_shape") { askDayShape = c.ask_day_shape ?? false }
+        if has("earn_until") { earnUntil = c.earn_until ?? "goal" }
+        if has("calendar_mode") { calendarAsk = (c.calendar_mode ?? "ask") != "off" }
+        if has("ask_recurring_events") { askRecurring = c.ask_recurring_events ?? false }
+        if has("learn_apps") { learnApps = c.learn_apps ?? true }
+        if has("resume_last_spot") { resumeSpot = c.resume_last_spot ?? true }
+        if has("relaunch_guard") { relaunchGuard = c.relaunch_guard ?? true }
+        if has("menu_countdown") { menuCountdown = c.menu_countdown ?? true }
+        if has("ai") {
+            let ai = raw["ai"] as? [String: Any] ?? [:]
+            aiProvider = (ai["provider"] as? String).map { $0 == "none" ? "" : $0 } ?? ""
+            aiModel = ai["model"] as? String ?? ""
+            aiBaseURL = ai["base_url"] as? String ?? ""
+        }
+        if has("about_me") { aboutMe = raw["about_me"] as? String ?? "" }
+    }
+
+    /// Catches up with config.json after something else changed it: keys changed there since this model last read or
+    /// wrote them are read again, unless they've been edited here since (the edit wins, and saves shortly). Nothing
+    /// else is touched, so a field you're typing in isn't reset under you.
+    func reload() {
+        let file = SettingsModel(fileOnly: ()).values(), mine = values()
+        let changed = Set(file.keys.filter { !SettingsModel.same(file[$0], baseline[$0]) && SettingsModel.same(mine[$0], baseline[$0]) })
+        guard !changed.isEmpty else { return }
+        load(only: changed)
+        for k in changed { baseline[k] = file[k] }
+    }
+
+    private static func same(_ a: Any?, _ b: Any?) -> Bool {
+        guard let a, let b else { return a == nil && b == nil }
+        return (a as AnyObject).isEqual(b)   // JSON values: numbers, strings, bools, arrays, dictionaries
     }
 
     static let providers: [(id: String, name: String)] = [
@@ -143,47 +204,68 @@ final class SettingsModel: ObservableObject {
         saving = true; defer { saving = false }
         let key = apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if includeKey, !key.isEmpty { Keychain.set(key); apiKeyDraft = ""; hasKey = true }
+        let all = values(), edited = all.filter { !SettingsModel.same($0.value, baseline[$0.key]) }
+        guard !edited.isEmpty else { return }
+        baseline.merge(edited) { $1 }
         editConfig { raw in
-            raw["drift_seconds"] = driftSeconds
-            raw["renudge_seconds"] = renudgeSeconds
-            raw["break_minutes"] = breakMinutes
-            raw["break_ratio"] = breakRatio
-            raw["mac_away_seconds"] = macAwayMinutes * 60
-            raw["morning_hour"] = morningHour
-            raw["recap_at"] = hhmm(recapAt)
-            raw["day_end"] = hhmm(dayEnd)
-            raw["idle_nudge_minutes"] = idleNudgeMinutes
-            raw["active_hours"] = [activeFrom, activeTo]
-            raw["distractions"] = ["sites": distractingSites, "apps": distractingApps]
-            raw["block_sites"] = distractingSites
-            raw["always_ok_apps"] = alwaysOkApps
-            raw["blocking"] = blocking
-            raw["cover_sound"] = coverSound
-            raw["sounds"] = sounds
-            raw["check_ins"] = checkIns
-            raw["stats_goal"] = statsGoal
-            raw["stats_week_goal"] = weekGoal
-            raw["streak_reminder"] = streakReminderOn ? hhmm(streakReminderAt) : ""
-            raw["lockin_apps"] = lockinApps
-            raw["morning_gate"] = morningGate
-            raw["earn_free_time"] = earnFreeTime
-            raw["free_passes"] = freePasses
-            raw["auto_start"] = autoStart
-            raw["week_plan"] = weekPlan
-            raw["ask_day_shape"] = askDayShape
-            raw["earn_until"] = earnUntil
-            raw["calendar_mode"] = calendarAsk ? "ask" : "off"
-            // "None" keeps the AI off; the planner then works by hand only.
-            raw["ai"] = ["provider": aiProvider.isEmpty ? "none" : aiProvider, "model": aiModel.trimmingCharacters(in: .whitespaces),
-                         "base_url": aiBaseURL.trimmingCharacters(in: .whitespaces)]
-            raw["about_me"] = aboutMe.trimmingCharacters(in: .whitespacesAndNewlines)
-            raw["blocks"] = blocks.map { b -> [String: Any] in
-                ["name": b.name, "minutes": b.minutes, "sites": b.sites ?? [], "apps": b.apps ?? [], "projects": b.projects ?? [],
-                 "offline_ok": b.offline_ok ?? false, "any_claude": b.any_claude ?? false, "terminal_ok": b.terminal_ok ?? true,
-                 "strict": b.strict ?? false]
-            }
+            for (k, v) in edited { raw[k] = v }
+            // Config can't be read without these, so a file missing them gets them too (a full save always wrote them).
+            for k in ["distractions", "block_sites", "blocks"] where raw[k] == nil { raw[k] = all[k] }
         }
         Task { @MainActor in Engine.shared.reloadConfig() }
+    }
+
+    /// What these pages write to config.json, by key.
+    private func values() -> [String: Any] {
+        var raw: [String: Any] = [:]
+        raw["drift_seconds"] = driftSeconds
+        raw["renudge_seconds"] = renudgeSeconds
+        raw["break_minutes"] = breakMinutes
+        raw["break_ratio"] = breakRatio
+        raw["mac_away_seconds"] = macAwayMinutes * 60
+        raw["morning_hour"] = morningHour
+        raw["recap_at"] = hhmm(recapAt)
+        raw["day_end"] = hhmm(dayEnd)
+        raw["idle_nudge_minutes"] = idleNudgeMinutes
+        raw["active_hours"] = [activeFrom, activeTo]
+        raw["distractions"] = ["sites": distractingSites, "apps": distractingApps]
+        raw["block_sites"] = distractingSites
+        raw["always_ok_apps"] = alwaysOkApps
+        raw["blocking"] = blocking
+        raw["cover_sound"] = coverSound
+        raw["sounds"] = sounds
+        raw["check_ins"] = checkIns
+        raw["stats_goal"] = statsGoal
+        raw["streak_min"] = streakMin
+        raw["home_tz"] = homeTZ
+        raw["stats_week_goal"] = weekGoal
+        raw["streak_reminder"] = streakReminderOn ? hhmm(streakReminderAt) : ""
+        raw["lockin_apps"] = lockinApps
+        raw["morning_gate"] = morningGate
+        raw["weekly_reset"] = weeklyReset
+        raw["xp_stakes"] = xpStakes
+        raw["earn_free_time"] = earnFreeTime
+        raw["free_passes"] = freePasses
+        raw["auto_start"] = autoStart
+        raw["week_plan"] = weekPlan
+        raw["ask_day_shape"] = askDayShape
+        raw["earn_until"] = earnUntil
+        raw["calendar_mode"] = calendarAsk ? "ask" : "off"
+        raw["ask_recurring_events"] = askRecurring
+        raw["learn_apps"] = learnApps
+        raw["resume_last_spot"] = resumeSpot
+        raw["relaunch_guard"] = relaunchGuard
+        raw["menu_countdown"] = menuCountdown
+        // "None" keeps the AI off; the planner then works by hand only.
+        raw["ai"] = ["provider": aiProvider.isEmpty ? "none" : aiProvider, "model": aiModel.trimmingCharacters(in: .whitespaces),
+                     "base_url": aiBaseURL.trimmingCharacters(in: .whitespaces)]
+        raw["about_me"] = aboutMe.trimmingCharacters(in: .whitespacesAndNewlines)
+        raw["blocks"] = blocks.map { b -> [String: Any] in
+            ["name": b.name, "minutes": b.minutes, "sites": b.sites ?? [], "apps": b.apps ?? [], "projects": b.projects ?? [],
+             "offline_ok": b.offline_ok ?? false, "any_claude": b.any_claude ?? false, "terminal_ok": b.terminal_ok ?? true,
+             "strict": b.strict ?? false].merging(b.check_ins.map { l in ["check_ins": l.map { c -> [String: Any] in ["minutes": c.minutes, "message": c.message] }] as [String: Any] } ?? [:]) { a, _ in a }
+        }
+        return raw
     }
 }
 
@@ -367,7 +449,14 @@ struct AppsSections: View {
                         }
                     }
                 }
-                Button { addRule() } label: { Label("Add a task rule", systemImage: "plus") }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                HStack(spacing: 16) {
+                    Button { addRule() } label: { Label("Add a task rule", systemImage: "plus") }.buttonStyle(.plain).foregroundStyle(Theme.accent)
+                    Button { m.blocks.append(Practice.template(taken: m.blocks.map(\.name))); openRule = m.blocks.count - 1 } label: {
+                        Label("Add practice template", systemImage: "timer")
+                    }
+                    .buttonStyle(.plain).foregroundStyle(Theme.accent)
+                    .help("A rule for timed practice: at 10 min, take the hint; at 20 min, watch the solution, then code it from memory. Type \"solved 696\" to get redos a day and three days later")
+                }
             } header: { Text("Task rules") } footer: {
                 Text("A task that mentions a rule's words gets that rule's apps, sites and Claude Code folders. Without a rule, lockin reuses what you allowed last time for a similar task.")
             }
@@ -411,6 +500,7 @@ struct RuleEditor: View {
                 TokenList(items: Binding(get: { rule.projects ?? [] }, set: { rule.projects = $0 }), placeholder: "e.g. my-project")
             }
             Toggle("Time away from the Mac counts (paper, iPad, reading)", isOn: Binding(get: { rule.offline_ok ?? false }, set: { rule.offline_ok = $0 }))
+            CheckInsEditor(checkIns: Binding(get: { rule.check_ins ?? [] }, set: { rule.check_ins = $0.isEmpty ? nil : $0 }))
             HStack { Spacer(); Button("Delete rule", role: .destructive, action: onDelete).controlSize(.small) }
         }
         .padding(.vertical, 6)
@@ -427,7 +517,7 @@ struct BlockingTab: View {
                 Toggle("Keep distractions covered until I've earned them", isOn: $m.earnFreeTime)
                 if m.earnFreeTime {
                     Picker("Earned when", selection: $m.earnUntil) {
-                        Text("Today's plan is done and today counts").tag("plan")
+                        Text("Today's plan is done (not habits) and today counts").tag("plan")
                         Text("Today counts").tag("goal")
                     }
                     LabeledContent("5-minute passes a day") {
@@ -436,7 +526,7 @@ struct BlockingTab: View {
                     }
                 }
             } header: { Text("Earn your free time") } footer: {
-                Text(m.earnUntil == "plan" ? "Outside sessions, the distractions below stay covered until everything on today's plan is checked off and you've focused \(fmtMinutes(m.statsGoal)). Breaks are never covered."
+                Text(m.earnUntil == "plan" ? "Outside sessions, the distractions below stay covered until today's sessions (habits aside) are checked off and you've focused \(fmtMinutes(m.statsGoal)). Breaks are never covered."
                                            : "Outside sessions, the distractions below stay covered until you've focused \(fmtMinutes(m.statsGoal)) today. Breaks are never covered.")
             }
             Section("Distractions") { DistractionGrid(m: m) }
@@ -444,6 +534,10 @@ struct BlockingTab: View {
                 TokenList(items: $m.alwaysOkApps, placeholder: "e.g. Spotify")
             } header: { Text("Always fine") } footer: { Text("Never covered, in any session.") }
             Section { Toggle("Play a soft sound when something gets covered", isOn: $m.coverSound) }
+            Section {
+                Toggle("Only allow the apps I really use for a task rule", isOn: $m.learnApps)
+                Toggle("Bring lockin back if it's force-quit during a Locked session", isOn: $m.relaunchGuard)
+            } footer: { Text("Learned apps need 2 similar past sessions; until then a rule allows all its apps. You can still add one from the cover.") }
         }
         .formStyle(.grouped)
     }
@@ -465,28 +559,44 @@ struct DayTab: View {
     var body: some View {
         Form {
             Section("Goal and streak") {
-                LabeledContent("A day counts after") { Stepper("\(m.statsGoal) min focused", value: $m.statsGoal, in: 10...240, step: 5) }
+                LabeledContent("Daily goal") { Stepper("\(m.statsGoal) min focused", value: $m.statsGoal, in: 10...240, step: 5) }
+                LabeledContent("Streak needs") { Stepper("\(m.streakMin) min, or one kept session", value: $m.streakMin, in: 5...120, step: 5) }
+                Text("One missed day is forgiven; two in a row breaks the streak. A 2-hour day banks a freeze (up to 2) that covers a second miss. Hitting the goal still earns +25 XP.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
                 LabeledContent("Weekly goal") { Stepper("\(m.weekGoal) days", value: $m.weekGoal, in: 1...7) }
                 Toggle("Remind me in the evening if today hasn't counted", isOn: $m.streakReminderOn)
                 if m.streakReminderOn { DatePicker("Remind me at", selection: $m.streakReminderAt, displayedComponents: .hourAndMinute) }
                 DatePicker("Recap and plan tomorrow at", selection: $m.recapAt, displayedComponents: .hourAndMinute)
             }
             Section {
+                Picker("Home time zone", selection: $m.homeTZ) {
+                    Text("Off").tag("")
+                    ForEach((HomeTime.choices + [TimeZone.current.identifier, m.homeTZ]).reduce(into: [String]()) { if !$1.isEmpty && !$0.contains($1) { $0.append($1) } }, id: \.self) { id in
+                        Text(HomeTime.name(id)).tag(id)
+                    }
+                }
+            } header: { Text("Travel") } footer: {
+                Text("Away from home, events and deadlines also show home time (\u{201C}· 9:00 AM ET\u{201D}). Type \u{201C}travel jan 12\u{201D} in the plan box, or skip the morning screen saying travel or flight: that day has no morning screen, no misses, and your streak is frozen.")
+            }
+            Section {
                 Toggle("Show my day full screen the first time I use my Mac each day", isOn: $m.morningGate)
                 Picker("Not before", selection: $m.morningHour) { ForEach(3..<12) { h in Text("\(h):00 AM").tag(h) } }
                 Toggle("Ask about breaks and a finish time", isOn: $m.askDayShape)
+                Toggle("Start the week with a review of last week (Mondays)", isOn: $m.weeklyReset)
+                Toggle("Offer to stake 50 XP on starting on time", isOn: $m.xpStakes)
                 HStack {
                     Spacer()
                     Button("Show it now") { Gate.shared.show() }.controlSize(.small)
                 }
             } header: { Text("Morning screen") } footer: {
-                Text("To get past it: lock in, start your day, or hold Skip and say why. Skips show up in your recap and stats.")
+                Text("To get past it: lock in, pick a start time, or hold Skip and say why. Miss that start time and it comes back once. Skips show up in your recap and stats. A stake pays +25 XP if you start within 10 minutes, and costs 50 if you don't.")
             }
             Section {
                 Toggle("Plan my week from my deadlines automatically", isOn: $m.weekPlan)
             } header: { Text("Your week") } footer: {
                 Text("Give to-do tasks a due date (\u{201C}physics midterm due thu 5h\u{201D}) and lockin spreads the work over the days before it, re-planning each morning and when a deadline changes. A test's work ends the day before it. Your own sessions never move.")
             }
+            PlanSmartsSection()
             Section("Sessions") {
                 Toggle("Ask me when a planned session's time comes (unanswered counts as missed)", isOn: $m.autoStart)
                 Picker("Breaks", selection: $m.breakRatio) {
@@ -500,9 +610,12 @@ struct DayTab: View {
                 }
                 Toggle("Halfway and last-minute check-ins", isOn: $m.checkIns)
                 Toggle("Soft sounds", isOn: $m.sounds)
+                Toggle("Reopen where I left off when a task starts again", isOn: $m.resumeSpot)
+                Toggle("Show the next session's countdown in the menu bar", isOn: $m.menuCountdown)
             }
             Section {
                 Toggle("Ask to lock in when a calendar event starts", isOn: $m.calendarAsk)
+                if m.calendarAsk { Toggle("Ask for repeating events too (like classes)", isOn: $m.askRecurring) }
                 if !calendarAllowed {
                     HStack {
                         Text("lockin can't see your calendar yet.").foregroundStyle(.secondary)
@@ -690,16 +803,25 @@ struct FlowLayout: Layout {
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let r = arrange(bounds.width, subviews)
-        for (i, p) in r.points.enumerated() { subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified) }
-    }
-    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (size: CGSize, points: [CGPoint]) {
-        var pts: [CGPoint] = [], x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
-        for s in subviews {
-            let sz = s.sizeThatFits(.unspecified)
-            if x + sz.width > width, x > 0 { x = 0; y += rowH + spacing; rowH = 0 }
-            pts.append(CGPoint(x: x, y: y)); x += sz.width + spacing; rowH = max(rowH, sz.height); maxX = max(maxX, x)
+        for (i, f) in r.frames.enumerated() {
+            subviews[i].place(at: CGPoint(x: bounds.minX + f.minX, y: bounds.minY + f.minY), proposal: ProposedViewSize(f.size))
         }
-        return (CGSize(width: maxX, height: y + rowH), pts)
+    }
+    /// Each child at its own width, but never wider than a row: a chip with a long title gets the row's width and
+    /// truncates (or wraps), instead of running past the window's edge and widening whatever holds it.
+    private func arrange(_ width: CGFloat, _ subviews: Subviews) -> (size: CGSize, frames: [CGRect]) {
+        var frames: [CGRect] = [], x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
+        for s in subviews {
+            var sz = s.sizeThatFits(.unspecified)
+            if sz.width > width {
+                sz = s.sizeThatFits(ProposedViewSize(width: width, height: nil))
+                sz.width = min(sz.width, width)
+            }
+            if x + sz.width > width, x > 0 { x = 0; y += rowH + spacing; rowH = 0 }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: sz))
+            maxX = max(maxX, x + sz.width); x += sz.width + spacing; rowH = max(rowH, sz.height)
+        }
+        return (CGSize(width: maxX, height: y + rowH), frames)
     }
 }
 

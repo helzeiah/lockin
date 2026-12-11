@@ -52,6 +52,15 @@ enum Detect {
         lock.lock(); defer { lock.unlock() }
         if d { _denied.insert(app) } else { _denied.remove(app) }
     }
+    /// Like osa(), for a script that runs every couple of seconds: compiled once and kept.
+    private static func osaKept(_ src: String) -> String? {
+        scriptLock.lock(); defer { scriptLock.unlock() }
+        var err: NSDictionary?
+        guard let s = compiled(src) else { return nil }
+        let r = s.executeAndReturnError(&err)
+        return err == nil ? r.stringValue : nil
+    }
+
     /// Like osa(), but remembers whether macOS refused access to `app`.
     static func osa(_ src: String, app: String) -> String? {
         scriptLock.lock(); defer { scriptLock.unlock() }
@@ -78,12 +87,22 @@ enum Detect {
         return String(data: d, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     }
 
+    /// The last folder found, by tty. Sessions check every 2 seconds, and the ps/lsof pipeline is five processes, so a
+    /// tab's answer is kept a few seconds; switching tabs or windows changes the tty, which asks again right away.
+    private static let projectLock = NSLock()
+    private static var lastProject: (tty: String, at: Date, folder: String?)?
+    static let projectCacheSeconds = 8.0
+
     // Folder of the Claude Code session in iTerm's front tab (tty -> claude process -> cwd).
     static func claudeProject(_ app: String) -> String? {
-        guard app == "iTerm2", let tty = osa("tell application \"iTerm2\" to return tty of current session of current window") else { return nil }
+        guard app == "iTerm2", let tty = osaKept("tell application \"iTerm2\" to return tty of current session of current window") else { return nil }
+        projectLock.lock(); let hit = lastProject; projectLock.unlock()
+        if let hit, hit.tty == tty, Date().timeIntervalSince(hit.at) < projectCacheSeconds { return hit.folder }
         let t = tty.replacingOccurrences(of: "/dev/", with: "")
         let out = sh("ps -t \(t) -o pid=,comm= | awk '$2 ~ /claude/ {print $1; exit}' | xargs -I{} lsof -a -p {} -d cwd -Fn 2>/dev/null | sed -n 's/^n//p'")
-        return out.isEmpty ? nil : out
+        let folder = out.isEmpty ? nil : out
+        projectLock.lock(); lastProject = (tty, Date(), folder); projectLock.unlock()
+        return folder
     }
 
     /// The front app, its open tab (browsers) and, with `terminals`, the folder of a Claude Code session in it.

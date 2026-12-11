@@ -4,7 +4,6 @@
     coach.py recap                -> today's focus and accountability record from log.jsonl
     coach.py slot MINUTES [SKIP]  -> the soonest start (HH:MM) around the calendar and what's already planned (no AI)
     coach.py todos [today|tomorrow] -> a message on stdin ("dump", "finished X", "free at 8 now") -> the AI edits that day
-    coach.py questions TASK_ID    -> up to 3 questions the AI would ask about a to-do list task, to plan it well
     coach.py breakdown TASK_ID    -> a to-do list task broken into 5-15 minute steps covering all of it (realistic minutes)
     coach.py tiny                 -> {"task", "details", "spent", "steps"} on stdin -> the one smallest next action (< 5 min)
     coach.py test                 -> checks the AI set up in Settings > AI planner
@@ -17,6 +16,7 @@ It needs one function, plan_lines(now) -> list of "• text" strings. It isn't p
 import datetime as dt
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -47,6 +47,18 @@ def plan_date(offset=0):
     today = os.environ.get("FOCUS_TODAY")
     base = dt.date.fromisoformat(today) if today else (dt.datetime.now() - dt.timedelta(hours=DAY_STARTS_AT)).date()
     return base + dt.timedelta(days=offset)
+
+
+def plan_time(hhmm, day):
+    """A plan's "HH:MM" as a datetime on plan day `day` (a date), or None. The day runs 4am to 4am, so a time before
+    4am is that night after midnight, not that morning: on Tuesday's plan "00:30" is early Wednesday (the app's
+    parsePlanTime)."""
+    try:
+        h, m = map(int, str(hhmm).split(":"))
+        t = dt.time(h, m)
+    except (ValueError, TypeError):
+        return None
+    return dt.datetime.combine(day + dt.timedelta(days=1) if h < DAY_STARTS_AT else day, t)
 
 
 def load_doc():
@@ -119,6 +131,14 @@ def extras():
 
 
 CALEVENTS = Path(os.environ.get("FOCUS_CALEVENTS") or ROOT / "calevents")
+# What Swift's CharacterSet.whitespaces trims (spaces and tabs, not line breaks), so titles match the app's.
+TITLE_SPACE = "\t" + "".join(map(chr, (0x20, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x202F, 0x205F, 0x3000)))
+
+
+def event_title(e):
+    """An event's title as the app has it (CalendarFeed): trimmed, "Event" when there's none."""
+    t = e.get("title")
+    return "Event" if t is None else str(t).strip(TITLE_SPACE)
 
 
 def calendar_events(offset=0):
@@ -133,16 +153,26 @@ def calendar_events(offset=0):
     if isinstance(evs, dict):
         return []
     res = []
+    skip = set(load_doc().get("skip_events") or []) if offset == 0 else set()   # "Ignore today" in the app
     for e in evs:
         if e.get("allDay"):
             continue
         st, en = dt.datetime.fromisoformat(e["start"]), dt.datetime.fromisoformat(e["end"])
-        res.append((st, en, e.get("title", "")))
+        title = event_title(e)
+        if f"{title}|{st:%H:%M}" in skip:   # the app's CalEvent.skipKey
+            continue
+        res.append((st, en, title))
     return sorted(res)
 
 
+def ceil5(t):
+    """`t` rounded up to a 5-minute mark, the grid the app times sessions on."""
+    hour = t.replace(minute=0, second=0, microsecond=0)
+    return hour + dt.timedelta(minutes=5 * math.ceil((t - hour).total_seconds() / 300))
+
+
 def free_windows(busy, start, day_end, min_minutes=20):
-    """Gaps between `start` and `day_end` not covered by the busy (start, end) ranges."""
+    """Gaps between `start` and `day_end` not covered by the busy (start, end) ranges. They start on 5-minute marks."""
     t = start.replace(second=0, microsecond=0)
     t += dt.timedelta(minutes=(5 - t.minute % 5) % 5)
     out = []
@@ -151,24 +181,18 @@ def free_windows(busy, start, day_end, min_minutes=20):
             continue
         if a > t:
             out.append((t, min(a, day_end)))
-        t = max(t, b)
+        t = ceil5(max(t, b))
     if t < day_end:
         out.append((t, day_end))
     return [(a, b) for a, b in out if (b - a).total_seconds() >= min_minutes * 60]
 
 
 def day_end_time(cfg, day=None, shape=None):
-    """When work stops that day: the finish time you gave for it, else the day_end setting."""
+    """When work stops that plan day (default today's): the finish time you gave for it, else the day_end setting.
+    "Done by 12:30 AM" is the night after the day, not that morning."""
     end = (shape or {}).get("finish") or cfg.get("day_end") or "23:30"
-    try:
-        eh, em = map(int, end.split(":"))
-        t = dt.time(eh, em)
-    except (ValueError, TypeError):
-        eh, t = 23, dt.time(23, 30)
-    day = day or dt.date.today()
-    if eh < DAY_STARTS_AT:   # "done by 12:30 AM" is the night after the day, not that morning
-        day += dt.timedelta(days=1)
-    return dt.datetime.combine(day, t)
+    day = day or plan_date()
+    return plan_time(end, day) or plan_time("23:30", day)
 
 
 def day_shape(doc, tomorrow=False):
@@ -201,21 +225,19 @@ def break_after(cfg, minutes):
         ratio = int(ratio)
     except (TypeError, ValueError):
         ratio = 5
-    return max(1, round(minutes / ratio)) if ratio > 0 else max(1, fixed)
+    return max(1, int(minutes / ratio + 0.5)) if ratio > 0 else max(1, fixed)   # halves round up, as in Swift
 
 
 def busy_from(items, day, cfg=None):
-    """(start, end) of to-dos that already have a time, plus the break after each."""
+    """(start, end) of to-dos that already have a time on plan day `day`, plus the break after each."""
     cfg = cfg if cfg is not None else load_config()
     out = []
     for t in items:
         if t.get("done") or len(t.get("start") or "") < 4:
             continue
-        try:
-            h, m = map(int, t["start"].split(":"))
-        except ValueError:
+        a = plan_time(t["start"], day)
+        if a is None:
             continue
-        a = dt.datetime.combine(day, dt.time(h, m))
         left = max(1, int(t.get("minutes", 30)) - int(t.get("spent", 0) or 0))
         out.append((a, a + dt.timedelta(minutes=left + break_after(cfg, left))))
     return out
@@ -223,18 +245,52 @@ def busy_from(items, day, cfg=None):
 
 def soonest_slot(minutes, skip=None):
     """Earliest start today for a `minutes`-long session: not before now, not overlapping calendar events or
-    to-dos that already have a time. Returns "HH:MM", or "" if nothing fits today."""
+    to-dos that already have a time. Returns "HH:MM", or "" if nothing fits today. "Today" is the plan day: after
+    midnight it's still the day before, with that day's finish time."""
     cfg = load_config()
-    today = dt.date.today()
+    day = plan_date()
     doc = load_doc()
     shape = day_shape(doc)
-    busy = ([(a, b) for a, b, _ in calendar_events()] + break_times(shape, today)
-            + busy_from([t for t in doc["items"] if t.get("id") != skip], today, cfg))
+    busy = ([(a, b) for a, b, _ in calendar_events()] + break_times(shape, day)
+            + busy_from([t for t in doc["items"] if t.get("id") != skip], day, cfg))
     need = dt.timedelta(minutes=minutes)
-    for a, b in free_windows(busy, dt.datetime.now(), day_end_time(cfg, today, shape), min_minutes=minutes):
+    now, end = dt.datetime.now(), day_end_time(cfg, day, shape)
+    item = next((t for t in doc["items"] if t.get("id") == skip), None) if skip else None
+    prime = prime_window(day) if item is not None and wants_prime(item) and cfg.get("prime_time", True) is not False else None
+    if prime and prime[0] > now:   # a hard or often-missed session: your best hours first, while they're still ahead
+        for a, b in free_windows(busy, prime[0], end, min_minutes=minutes):
+            if a < prime[1] and b - a >= need:
+                return f"{a:%H:%M}"
+    for a, b in free_windows(busy, now, end, min_minutes=minutes):
         if b - a >= need:
             return f"{a:%H:%M}"
     return ""
+
+
+def wants_prime(item):
+    """Hard (effort 3, or an hour or more when it wasn't said) or missed before: the app's PrimeTime.wants."""
+    try:
+        minutes = int(item.get("minutes") or 0)
+        effort = int(item.get("effort") or (3 if minutes >= 60 else 2 if minutes >= 30 else 1))
+        return effort >= 3 or int(item.get("missed") or 0) >= 1
+    except (TypeError, ValueError):
+        return False
+
+
+def prime_window(day):
+    """The hours you keep sessions best, as (start, end) on plan day `day`: the app works them out once a day from the
+    log and writes prime.json. None when it hasn't, or there isn't enough history."""
+    try:
+        p = json.loads((DATA / "prime.json").read_text())
+        if p.get("date") != day.isoformat() or "from" not in p:
+            return None
+        a, b = int(p["from"]), int(p["to"])
+    except (OSError, json.JSONDecodeError, TypeError, ValueError, KeyError):
+        return None
+    base = dt.datetime.combine(day, dt.time(0, 0))
+    def at(h):
+        return base + dt.timedelta(hours=h + (24 if h < DAY_STARTS_AT else 0))
+    return at(a), at(b) if b > a else at(a) + dt.timedelta(hours=4)
 
 
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
@@ -299,7 +355,7 @@ def plan_context(text, day="today"):
         except Exception:
             notes = ""
     which = f"tomorrow ({pdate:%A %B %d})" if tomorrow else "today"
-    level = doc.get("tomorrow_level" if tomorrow else "level")
+    level = None   # 3.1: the energy picker is gone; a level an older version saved is ignored
     sizes = {"small": "15-25", "large": "60-90"}
     level_rule = {
         "small": "Low energy today. Plan a lighter day: no session over 25 minutes, the easiest and most urgent first to build momentum, and only what really matters today.",
@@ -322,7 +378,7 @@ How to update:
   the day, fill free time, or "what should I do", pull from it: overdue and due-soon first, then starred. Add one
   using its "L:" ref, its title as the task, and its minutes if it has them; use its notes to size and order it.
   For a narrow edit ("done X", "free at 8") leave the list alone.
-- One concrete action per item ("Write the intro section of the essay"). {("Chunks of " + sizes[level] + " minutes.") if level in sizes else "Chunks of 25-90 minutes."}
+- One concrete action per item ("Write the intro section of the essay"). {("Chunks of " + sizes[level] + " minutes.") if level in sizes else "Chunks of 30-45 minutes; only split work over 50 minutes, and keep a length the user gave."}
 {("- ENERGY TODAY: " + level_rule + chr(10)) if level_rule else ""}- Order unfinished items hardest first while they're fresh: most time-sensitive (overdue, due today, then tomorrow),
   then the hardest (list "difficulty", else the longest), then the longest. Easier, lower-stress items go later in the day.
 - "why": at most 8 words.
@@ -500,13 +556,9 @@ def clock(t):
     return f"{t:%-I:%M %p}"
 
 
-def todo_start(t, now):
-    """A to-do's "HH:MM" start as a datetime today, or None."""
-    try:
-        h, m = map(int, (t.get("start") or "").split(":"))
-        return now.replace(hour=h, minute=m, second=0, microsecond=0)
-    except ValueError:
-        return None
+def todo_start(t, day):
+    """A to-do's "HH:MM" start as a datetime on plan day `day` (tonight's 00:15 after 23:00), or None."""
+    return plan_time(t.get("start") or "", day)
 
 
 def plan():
@@ -516,7 +568,7 @@ def plan():
     timeline = [(a, f"• {clock(a)} · {t.split('|')[0].strip()} (until {clock(b)})") for a, b, t in calendar_events() if b > now]
     open_todos = [t for t in load_todos() if not t.get("done")]
     for t in open_todos:
-        st = todo_start(t, now)
+        st = todo_start(t, plan_date())
         left = max(1, t["minutes"] - t.get("spent", 0))
         timeline.append((st or dt.datetime.max, f"• {clock(st) + ' · ' if st else ''}{t['task']} ({left} min)"))
     lines += [l for _, l in sorted(timeline, key=lambda x: x[0])[:6]]
@@ -538,12 +590,18 @@ def recap():
     ev = today_events()
     ends = [e for e in ev if e["type"] == "block_end"]
     focused = sum(e.get("focused_min", 0) for e in ends)
-    kept = [e for e in ends if e.get("completed")]
-    early = [e for e in ends if not e.get("completed") and e.get("how") != "replaced"]
+    # Kept is the same as Stats.kept in the app: it ran its planned length. Lines from before v2 (no "v") keep the
+    # rule they were logged under.
+    def ran_full(e):
+        return bool(e.get("completed")) and ("v" not in e or e.get("how") != "finished")
+    kept = [e for e in ends if ran_full(e)]
+    early = [e for e in ends if not ran_full(e) and e.get("how") != "replaced"]
+    finished = [e for e in ends if e.get("completed")]
     covers = [e for e in ev if e["type"] in ("drift", "blocked")]
     passes = [e for e in ev if e["type"] == "pass"]
     skipped = [e for e in ev if e["type"] == "gate_skipped"]
     quits = [e for e in ev if e["type"] == "quit_during_session"]
+    side = side_notes(ev)
     top = {}
     for d in covers:
         top[d.get("what", "?")] = top.get(d.get("what", "?"), 0) + 1
@@ -553,10 +611,10 @@ def recap():
         out.append("Skipped the morning plan: " + "; ".join(e.get("reason", "no reason") for e in skipped)[:120])
     if not ends:
         out.insert(0, "Recap: no sessions today. Tomorrow, start with one 25-minute session. That's it.")
-        return "\n".join(out)
+        return "\n".join(out + side)
     out.insert(0, f"Recap: {focused // 60}h {focused % 60}m focused · {len(kept)} kept, {len(early)} ended early.")
-    if kept:
-        out.append("Finished: " + ", ".join(sorted({e.get("task") or e["name"] for e in kept}))[:160])
+    if finished:
+        out.append("Finished: " + ", ".join(sorted({e.get("task") or e["name"] for e in finished}))[:160])
     if worst:
         out.append("Biggest pulls: " + worst)
     if passes or quits:
@@ -565,7 +623,19 @@ def recap():
     todos = load_todos()
     if todos:
         out.append(f"Plan: {sum(bool(t.get('done')) for t in todos)}/{len(todos)} done")
-    return "\n".join(out)
+    return "\n".join(out + side)
+
+
+def side_notes(ev):
+    """Ideas parked from the cover and phone pulls (the away card's "Phone"), as recap lines."""
+    parked = sum(e["type"] == "parked" for e in ev)
+    phone = sum(e["type"] == "phone" for e in ev)
+    parts = []
+    if parked:
+        parts.append(f"Parked {parked} idea{'s' if parked != 1 else ''} for later")
+    if phone:
+        parts.append(f"{phone} phone pull{'s' if phone != 1 else ''}")
+    return [" · ".join(parts)] if parts else []
 
 
 if __name__ == "__main__":

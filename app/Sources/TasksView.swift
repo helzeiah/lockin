@@ -2,24 +2,18 @@ import AppKit
 import SwiftUI
 
 /// The running to-do list: everything you need to do, with due dates, lengths and stars, until it's done. Planning a
-/// day pulls from it; lockin asks a few questions about each task so it can plan it well.
+/// day pulls from it. A task without a due date gets one-tap chips for one, and deadlines on the calendar are offered.
 struct TasksView: View {
     @EnvironmentObject var e: Engine
     @State private var text = ""
     @State private var editingId: String?
     @State private var hoverId: String?
     @State private var showDone = false
-    @State private var questionsHidden = false
     @State private var effort = 0                // difficulty for what you add next; 0 = not set
     @FocusState private var addFocused: Bool
 
     private var open: [ListTask] { TaskList.ranked(e.listTasks) }
     private var finished: [ListTask] { e.listTasks.filter(\.isDone).sorted { ($0.done ?? "") > ($1.done ?? "") } }
-    /// The next task with questions waiting: the newest first, so what you just added gets asked about right away.
-    private var asking: ListTask? {
-        e.listTasks.filter { !$0.isDone && $0.needsAnswers }
-            .max { ($0.created ?? "", -(e.listTasks.firstIndex(of: $0) ?? 0)) < ($1.created ?? "", -(e.listTasks.firstIndex(of: $1) ?? 0)) }
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,10 +23,7 @@ struct TasksView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     addField.padding(.horizontal, 12).padding(.bottom, 12)
-                    if let t = asking, !questionsHidden {
-                        TaskQuestionsCard(t: t, waiting: e.listTasks.filter(\.needsAnswers).count) { questionsHidden = true }
-                            .padding(.horizontal, 12).padding(.bottom, 12)
-                    }
+                    DeadlineSuggestions().padding(.horizontal, 12).padding(.bottom, 8)
                     if let err = e.listError { Text(err).font(.system(size: 12)).foregroundStyle(Theme.danger).padding(.horizontal, 16).padding(.bottom, 6) }
                     if e.listTasks.isEmpty { empty } else { list }
                 }
@@ -50,9 +41,6 @@ struct TasksView: View {
                 Text("To-do").font(.system(size: 28, weight: .bold)).tracking(-0.5)
             }
             Spacer()
-            if questionsHidden, asking != nil {
-                Button("Questions") { questionsHidden = false }.buttonStyle(SecondaryButtonStyle()).help("Answer lockin's questions about your tasks")
-            }
         }
         .padding(.horizontal, 28).padding(.top, 36).padding(.bottom, 14)
     }
@@ -77,14 +65,15 @@ struct TasksView: View {
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.primary.opacity(0.06)))
-            Text("\"due fri\", \"due wed 9am\", \"by 12/5\", \"4h\", a leading * (star) and \"hard\" or \"easy\" at the end work. Tasks with a due date get spread over your week. Paste a list to add one per line.")
+            Text("\"due fri\", \"due wed 9am\", \"by 12/5\", \"exam thu\", \"next mon\", \"4h\", \"1h 30m\", a leading * (star) and \"hard\" or \"easy\" at the end work. Tasks with a due date get spread over your week. Separate tasks with commas, or paste a list to add one per line.")
                 .font(.system(size: 11)).foregroundStyle(.tertiary).padding(.leading, 4)
         }
     }
 
     private func add() {
+        if e.logSolved(text) != nil { text = ""; addFocused = true; return }   // "solved 696": redos (see Practice)
         guard !e.addListTasks(text, effort: effort == 0 ? nil : effort).isEmpty else { return }
-        text = ""; questionsHidden = false; addFocused = true
+        text = ""; addFocused = true
     }
 
     private var empty: some View {
@@ -143,7 +132,8 @@ struct ListTaskRow: View {
     @Binding var hoverId: String?
     @Binding var editingId: String?
     private var hover: Bool { hoverId == t.id }
-    private var onToday: Bool { e.todos.contains { $0.task_id == t.id && !$0.isDone } }
+    /// Planned already, so "Today" wouldn't add it (see Engine.plannedTasks).
+    private var onToday: Bool { e.plannedTasks(for: .today).contains(t.id) }
     /// The days this week it's planned on, for the chip: "Today, Wed, Thu".
     private var plannedDays: [PlanDay] { PlanDay.week.filter { d in e.list(d).contains { $0.task_id == t.id && !$0.isDone } } }
 
@@ -163,7 +153,7 @@ struct ListTaskRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(t.title).font(.system(size: 14, weight: .medium)).strikethrough(t.isDone)
                     .foregroundStyle(t.isDone ? .tertiary : .primary).lineLimit(2)
-                // Notes on one line, the first step on the next; answers to the AI's questions live in the editor.
+                // Notes on one line, the first step on the next.
                 if let n = t.notes, !n.isEmpty {
                     Text(n.split(whereSeparator: \.isNewline).joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
                 }
@@ -173,6 +163,10 @@ struct ListTaskRow: View {
                 }
                 if !t.isDone, chips {
                     HStack(spacing: 6) {
+                        if t.parked != nil {
+                            chip("Parked", icon: "lightbulb", tint: .secondary)
+                                .help("Parked from the cover. Star it or give it a date to keep it; untouched ideas are archived after \(Engine.parkedKeepDays) days")
+                        }
                         if !t.dueLabel().isEmpty { chip(t.dueLabel() + (t.due_at.map { " " + clockLabel($0) } ?? ""), icon: t.isExam ? "graduationcap" : "clock", tint: dueTint) }
                         chip((t.minutes == nil || t.estimated == true ? "~" : "") + fmtMinutes(t.length), icon: "hourglass", tint: .secondary)
                             .help(t.minutes == nil || t.estimated == true ? "Estimated generously. Click the task to set it yourself" : "How long it takes")
@@ -184,6 +178,7 @@ struct ListTaskRow: View {
                                 .help("Planned this week")
                         }
                     }
+                    if t.due == nil, !(t.skipped ?? false) { quickDue }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -215,6 +210,19 @@ struct ListTaskRow: View {
     }
 
     private var chips: Bool { true }
+
+    /// No due date yet: one tap sets one (the week planner spreads dated tasks over the week), or "No date" stops asking.
+    private var quickDue: some View {
+        HStack(spacing: 5) {
+            Text("Due?").font(.system(size: 11, weight: .medium)).foregroundStyle(.tertiary)
+            ForEach(DeadlineSuggest.quickDues, id: \.self) { w in
+                Button(w) { e.setQuickDue(t.id, w) }.buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 7).padding(.vertical, 2).background(Capsule().fill(Theme.accent.opacity(0.1)))
+            }
+            Button("No date") { e.setQuickDue(t.id, nil) }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.secondary)
+                .padding(.horizontal, 4)
+        }
+    }
 
     /// Its difficulty, click to change (only on hover while it isn't set).
     @ViewBuilder private var effortChip: some View {
@@ -257,17 +265,25 @@ struct ListTaskEditor: View {
     @State private var minutes = 0
     @State private var firstStep = ""
     @State private var effort = 0
+    @FocusState private var titleFocused: Bool
+
+    /// The lengths to pick from, with the one it has when that's none of them ("1h 15m", a typed "10h").
+    private var lengths: [Int] {
+        let common = [15, 30, 45, 60, 90, 120, 180, 240, 300, 360, 480]
+        return t.estimated == true || common.contains(t.minutes ?? 0) ? common : (common + [t.minutes ?? 0]).filter { $0 > 0 }.sorted()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("Task", text: $title).textFieldStyle(.plain).font(.system(size: 14, weight: .semibold))
+                .focused($titleFocused).onSubmit(save)
             TextField("Notes", text: $notes, axis: .vertical).textFieldStyle(.plain).font(.system(size: 12.5)).lineLimit(1...5)
             HStack(spacing: 14) {
                 Toggle("Due", isOn: $hasDue).toggleStyle(.checkbox)
                 DatePicker("", selection: $due, displayedComponents: .date).labelsHidden().disabled(!hasDue)
                 Picker("Length", selection: $minutes) {
                     Text("Estimate (~\(fmtMinutes(t.minutes ?? t.length)))").tag(0)
-                    ForEach([15, 30, 45, 60, 90, 120, 180, 240], id: \.self) { Text(fmtMinutes($0)).tag($0) }
+                    ForEach(lengths, id: \.self) { Text(fmtMinutes($0)).tag($0) }
                 }
                 .frame(width: 170)
                 Picker("Difficulty", selection: $effort) {
@@ -277,15 +293,7 @@ struct ListTaskEditor: View {
                 .frame(width: 170)
             }
             .font(.system(size: 12.5))
-            TextField("First step", text: $firstStep).textFieldStyle(.plain).font(.system(size: 12.5))
-            if let qa = t.qa, !qa.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Your answers").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
-                    ForEach(Array(qa.enumerated()), id: \.offset) { _, x in
-                        Text("\(x.q) \(x.a)").font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                }
-            }
+            TextField("First step", text: $firstStep).textFieldStyle(.plain).font(.system(size: 12.5)).onSubmit(save)
             if let steps = t.steps, !steps.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Steps (from the AI)").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
@@ -309,6 +317,7 @@ struct ListTaskEditor: View {
         .onAppear {
             title = t.title; notes = t.notes ?? ""; hasDue = t.dueDate != nil; due = t.dueDate ?? Stats.today
             minutes = t.estimated == true ? 0 : (t.minutes ?? 0); firstStep = t.first_step ?? ""; effort = t.effort ?? 0
+            titleFocused = true
         }
     }
 
@@ -318,78 +327,15 @@ struct ListTaskEditor: View {
         e.updateListTask(t.id) { x in
             x.title = name
             x.notes = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            x.due = hasDue ? DateFormatter.ymd.string(from: due) : (x.due == nil ? nil : "")
+            let newDue = hasDue ? DateFormatter.ymd.string(from: due) : (x.due == nil ? nil : "")
+            if newDue != x.due { x.due_at = nil }   // its time was for the old date ("due wed 9am")
+            x.due = newDue
             if minutes > 0 { x.minutes = minutes; x.estimated = false }   // a length you set replaces the estimate
             x.effort = effort > 0 ? effort : nil
             let step = firstStep.trimmingCharacters(in: .whitespaces)
-            x.first_step = step.isEmpty ? x.first_step : step
+            x.first_step = step.isEmpty ? nil : step   // cleared: no first step
         }
         onClose()
-    }
-}
-
-/// lockin's one question about a new task: when it's due (that's what the week planner needs). It can be skipped.
-/// Its length and first step aren't asked: they're estimated.
-struct TaskQuestionsCard: View {
-    @EnvironmentObject var e: Engine
-    let t: ListTask
-    let waiting: Int
-    let onHide: () -> Void
-    @State private var picking = false
-    @State private var pick = Date()
-
-    private var basic: ListTask.Question? { t.openQuestions.first }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                Label("About \u{201C}\(t.title)\u{201D}", systemImage: "questionmark.bubble")
-                    .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
-                Spacer()
-                if waiting > 1 { Text("\(waiting - 1) more after this").font(.system(size: 11)).foregroundStyle(.tertiary) }
-                Button("Not now", action: onHide).buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary)
-            }
-            content
-        }
-        .padding(14)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.accent.opacity(0.08)))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.accent.opacity(0.25)))
-    }
-
-    @ViewBuilder private var content: some View {
-        switch basic {
-        case .due?:
-            question("When is it due?")
-            HStack(spacing: 6) {
-                ForEach(["Today", "Tomorrow", "Fri", "Next week"], id: \.self) { w in
-                    Button(w) { setDue(TaskList.dueDate(w, now: Date())) }.buttonStyle(SecondaryButtonStyle())
-                }
-                Button("Pick a date…") { picking = true }.buttonStyle(SecondaryButtonStyle())
-                    .popover(isPresented: $picking) {
-                        VStack(spacing: 8) {
-                            DatePicker("", selection: $pick, in: Stats.today..., displayedComponents: .date).datePickerStyle(.graphical).labelsHidden()
-                            Button("Set") { picking = false; setDue(pick) }.buttonStyle(PrimaryButtonStyle())
-                        }
-                        .padding(12)
-                    }
-                Button("No due date") { e.updateListTask(t.id) { $0.due = "" } }.buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(.secondary)
-            }
-        case nil:
-            Text("That's everything for this one.").font(.system(size: 12.5)).foregroundStyle(.secondary)
-        }
-        if basic != nil {
-            Button("Stop asking about this one") { e.updateListTask(t.id) { $0.skipped = true } }
-                .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.tertiary)
-        }
-    }
-
-    private func question(_ q: String) -> some View {
-        Text(q).font(.system(size: 14.5, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func setDue(_ d: Date?) {
-        guard let d else { return }
-        e.updateListTask(t.id) { $0.due = DateFormatter.ymd.string(from: d) }
     }
 }
 
@@ -401,6 +347,7 @@ struct SmallestStepButton: View {
     var taskId: String? = nil
     var spent = 0
     var apps: [String]? = nil
+    var todoId: String? = nil       // a plan item it was opened from: the session counts toward that one
     @State private var open = false
     @State private var step: String?
 
@@ -418,7 +365,7 @@ struct SmallestStepButton: View {
                             if e.block == nil {
                                 Button("Lock in 5 min") {
                                     open = false
-                                    e.startSession(task: step, minutes: 5, apps: apps ?? TaskMatch.apps(for: task, cfg: e.cfg).apps)
+                                    e.startSession(task: step, minutes: 5, apps: apps ?? TaskMatch.apps(for: task, cfg: e.cfg).apps, todoId: todoId)
                                 }
                                 .buttonStyle(PrimaryButtonStyle())
                             }

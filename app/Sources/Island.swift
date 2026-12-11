@@ -226,9 +226,14 @@ struct IslandView: View {
                         .foregroundStyle(.white.opacity(0.92)).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
                     iconButton("plus", help: "Add 5 minutes") { e.addFive() }
-                    iconButton("stop.fill", help: e.locked && !e.isBreak ? "End early" : "Stop") {
-                        e.requestStop()
+                    if e.locked && !e.isBreak {   // Locked: a hold, like the menu bar and Today, not a one-click way out
+                        HoldStopButton { e.requestStop() }
+                    } else {
+                        iconButton("stop.fill", help: "Stop") { e.requestStop() }
                     }
+                }
+                if !e.isBreak, let step = SessionStep.shared.current(b) {   // the step it opened on, its first 10 minutes
+                    Text("Step 1 · 5 min: \(step)").font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
                 }
                 GeometryReader { gr in
                     ZStack(alignment: .leading) {
@@ -330,9 +335,9 @@ struct IslandView: View {
                         Text(c.subtitle).font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.6)).lineLimit(3)
                             .opacity(c.xp?.levelUp == true && shownLevel(c) != c.xp.map { Rewards.level(of: $0.to) } ? 0 : 1)
                     }
-                    if let at = c.countdown {
+                    if let at = c.countdown {   // what happens at zero: "Time's up" ends the session as done
                         let secs = max(0, Int(at.timeIntervalSince(e.now).rounded(.up)))
-                        Text("Starts in \(secs)s").font(.system(size: 11.5, weight: .semibold, design: .rounded)).monospacedDigit()
+                        Text("\(c.onTimeout == .finishSession ? "Done" : "Starts") in \(secs)s").font(.system(size: 11.5, weight: .semibold, design: .rounded)).monospacedDigit()
                             .foregroundStyle(Theme.accent).contentTransition(.numericText(countsDown: true))
                     }
                 }
@@ -525,6 +530,29 @@ struct BurstRing: View {
         Circle().stroke(color, lineWidth: 2.5).frame(width: 40, height: 40)
             .scaleEffect(go ? 2.1 : 0.7).opacity(go ? 0 : 1)
             .onAppear { withAnimation(.easeOut(duration: 0.8)) { go = true } }
+    }
+}
+
+/// The notch's stop button in Locked mode: hold it for 2 seconds (a ring fills around it), then it asks what you're
+/// stopping for, the same as "Hold to stop" in the menu bar.
+struct HoldStopButton: View {
+    var seconds = 2.0
+    var action: () -> Void
+    @State private var progress = 0.0
+
+    var body: some View {
+        Image(systemName: "stop.fill").font(.system(size: 9.5, weight: .bold)).foregroundStyle(.white.opacity(0.75))
+            .frame(width: 22, height: 22).background(Circle().fill(.white.opacity(0.1)))
+            .overlay(Circle().trim(from: 0, to: progress).stroke(Theme.danger, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)))
+            .contentShape(Circle())
+            .onLongPressGesture(minimumDuration: seconds, maximumDistance: 30, pressing: { down in
+                if down { withAnimation(.linear(duration: seconds)) { progress = 1 } }
+                else { withAnimation(.easeOut(duration: 0.2)) { progress = 0 } }
+            }, perform: {
+                progress = 0
+                action()
+            })
+            .help("Hold for \(Int(seconds)) seconds to end early")
     }
 }
 

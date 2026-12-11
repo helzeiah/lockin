@@ -2,8 +2,9 @@ import Foundation
 
 /// Plans the week from your deadlines: each dated task's remaining work goes on the days before it's due, balanced so
 /// no day gets more than its share. A test's work ends the day before it; a morning deadline's too. Small tasks
-/// (90 minutes or less) stay whole on the first day with room; big ones are spread over the days they have, filling
-/// the lightest days first. Pure: the Engine gives it the tasks and each day's room and writes the result.
+/// (90 minutes or less) stay whole on the first day with room; big ones are spread over about a day per 45 minutes
+/// of work, the lightest days they have. Work due later today only gets the time until then. Pure: the Engine gives
+/// it the tasks and each day's room and writes the result.
 enum WeekPlanner {
     struct Placement: Equatable { var taskId: String; var day: Int; var minutes: Int }
     struct Result: Equatable {
@@ -46,22 +47,33 @@ enum WeekPlanner {
             if last >= n {   // due after this week: this week gets its share of the days until then
                 need = up5(Int((Double(need) * Double(n) / Double(last + 1)).rounded(.up)))
             }
-            if need <= wholeUpTo, let d = window.first(where: { cap[$0] >= need }) {
+            // Due later today: today's room for it ends then (in 5s), however much the day has.
+            let due = t.dueDate.flatMap { d in t.due_at.flatMap { parseHHMM($0, on: d) } }
+            let untilDue = due.map { Int($0.timeIntervalSince(now) / 60) / 5 * 5 }.flatMap { $0 > 0 ? $0 : nil }
+            func room(_ d: Int) -> Int { d == 0 ? min(cap[0], untilDue ?? cap[0]) : cap[d] }
+            if need <= wholeUpTo, let d = window.first(where: { room($0) >= need }) {
                 place(t.id, d, need); continue
             }
-            // Balanced: 5 minutes at a time onto the day in its window with the most room left (the earliest on a tie).
+            // Balanced: about a day per 45 minutes, the days in its window with the most room (the earliest on a tie);
+            // 5 minutes at a time onto whichever of them has the most room left. Another day joins only when they fill.
+            func roomier(_ a: Int, _ b: Int) -> Bool { room(a) != room(b) ? room(a) > room(b) : a < b }
+            var days = Array(window.filter { room($0) >= 5 }.sorted(by: roomier).prefix(Int((Double(need) / 45).rounded(.up))))
             var given = Array(repeating: 0, count: n)
             func roomiest() -> Int? {
                 var best: Int?
-                for d in window where cap[d] - given[d] >= 5 {
-                    if best == nil || cap[d] - given[d] > cap[best!] - given[best!] { best = d }   // earliest wins a tie
+                for d in days where room(d) - given[d] >= 5 {
+                    if best == nil || room(d) - given[d] > room(best!) - given[best!] || (room(d) - given[d] == room(best!) - given[best!] && d < best!) { best = d }
                 }
                 return best
             }
-            while need > 0, let d = roomiest() { given[d] += 5; need -= 5 }
-            // Slivers shorter than a real session join the task's biggest day when it has room, else they stay.
+            while need > 0 {
+                if let d = roomiest() { given[d] += 5; need -= 5; continue }
+                guard let more = window.filter({ !days.contains($0) && room($0) >= 5 }).sorted(by: roomier).first else { break }
+                days.append(more)
+            }
+            // Slivers shorter than a real session join the task's biggest other day that has room, else they stay.
             for d in window where given[d] > 0 && given[d] < minPiece {
-                if let big = window.filter({ $0 != d && given[$0] >= minPiece && cap[$0] - given[$0] >= given[d] }).max(by: { given[$0] < given[$1] }) {
+                if let big = window.filter({ $0 != d && given[$0] > 0 && room($0) - given[$0] >= given[d] }).max(by: { given[$0] < given[$1] }) {
                     given[big] += given[d]; given[d] = 0
                 }
             }
@@ -73,18 +85,22 @@ enum WeekPlanner {
 }
 
 extension Engine {
-    /// The most deadline work the week planner puts on a day (minutes).
-    var weekCap: Int { Int(((cfg.week_hours ?? 4) * 60).rounded()) }
+    /// The most deadline work the week planner puts on a day (minutes): your usual day (see Capacity.weekCap), not
+    /// a number you set. The old week_hours setting is ignored.
+    var weekCap: Int { Capacity.weekCap(capacity()?.typical) }
 
     /// A session planning the week again leaves alone: anything you planned yourself, and the planner's own once
     /// they're done, started or running.
     func keptOnReplan(_ t: Todo) -> Bool { !t.isAuto || t.isDone || (t.spent ?? 0) > 0 || t.id == block?.todoId }
 
     /// Minutes free for deadline work on each day this week: the daily cap less what's planned there already (your
-    /// own sessions, habits, repeats), and today, no more than the time it has left.
+    /// own sessions, habits, repeats), and today, no more than the time it has left. Habits and repeats count on every
+    /// day they come up, before they're on that day's plan (they join it the morning of).
     func weekCapacity(_ d: TodoDoc) -> [Int] {
         PlanDay.week.map { day in
-            let kept = d.list(day).filter(keptOnReplan).reduce(0) { $0 + $1.minutes }
+            let weekday = Calendar.current.component(.weekday, from: day.date())
+            let repeats = routines.filter { r in r.days.contains(weekday) && !d.list(day).contains { $0.ref == r.id } }.reduce(0) { $0 + $1.minutes }
+            let kept = d.list(day).filter(keptOnReplan).reduce(0) { $0 + $1.minutes } + repeats
             var room = max(0, weekCap - kept)
             if day == .today {
                 // freeMinutes counts every open session; the planner's own (about to be replaced) don't take room.
@@ -157,12 +173,6 @@ extension Engine {
         guard cfg.week_plan ?? true, UserDefaults.standard.string(forKey: "weekPlanned") != today(),
               listTasks.contains(where: { !$0.isDone && $0.dueDate != nil }) else { return }
         planWeek(quiet: true)
-    }
-
-    func setWeekHours(_ hours: Double) {
-        editConfig { $0["week_hours"] = hours }
-        reloadConfig()
-        planWeek()
     }
 
     /// Minutes planned on a day, and how many of them the week planner put there.
@@ -244,14 +254,14 @@ extension Engine {
         guard let p = PlanParser.parse(text).first else { return }
         // Already a habit by that name: typing it again with a length changes the length.
         if let r = routines.first(where: { $0.isHabit && $0.task.caseInsensitiveCompare(p.task) == .orderedSame }) {
-            if let m = p.minutes { setHabitMinutes(r.id, m) }
+            if let m = p.minutes { setHabitMinutes(r.id, m) } else { showPlanNote("\(r.task) is already a daily habit") }
             return
         }
-        let r = Routine(id: Todo.newId(), task: p.task, minutes: p.minutes ?? 15, start: p.start ?? "", days: Array(1...7),
+        let r = Routine(id: Todo.newId(), task: p.task, minutes: min(max(p.minutes ?? 15, 5), 240), start: p.start ?? "", days: Array(1...7),
                         apps: TaskMatch.apps(for: p.task, cfg: cfg).apps, habit: true)
         saveRoutines(routines + [r])
         var d = TodoDoc.load(); d.addRoutines(routines); d.save(); reloadTodos()
-        showPlanNote("New daily habit: \(r.task) · \(r.minutes) min")
+        showPlanNote("New daily habit: \(r.task) · \(r.minutes) min" + (clockLabel(r.start).isEmpty ? "" : " at " + clockLabel(r.start)))
     }
 
     /// A habit's length: the habit, and today's (and the rest of the week's) unstarted copies of it.

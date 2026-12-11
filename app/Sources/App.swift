@@ -20,7 +20,13 @@ struct FocusApp: App {
 struct MenuLabel: View {
     @EnvironmentObject var e: Engine
     @ObservedObject private var clock = Clock.shared
-    var body: some View { Image(nsImage: MenuIcon.image(for: e)) }
+    var body: some View {
+        if let up = e.upNext, e.block == nil {   // "Co-op in 25m" within an hour of a planned start (UpNext.swift)
+            HStack(spacing: 4) { Image(nsImage: MenuIcon.image(for: e)); Text(up) }
+        } else {
+            Image(nsImage: MenuIcon.image(for: e))
+        }
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -40,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     else if let task { e.startSession(task: task, minutes: minutes ?? 45) }
                     else { e.startQuick(minutes: minutes ?? 25) }
                 case "next": if let t = e.nextTodo { e.startTodo(t) }
-                case "stop": e.stopBlock(completed: false)
+                case "stop": e.requestStop()   // same as the Stop button: asks finished, break or stop for now (a break just ends)
                 case "plan": Planner.shared.open(tab: .plan, day: .today)
                 case "tomorrow": Planner.shared.open(tab: .plan, day: .tomorrow)
                 case "todo": Planner.shared.open(tab: .tasks)
@@ -76,7 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Quitting mid-session is on the record; the session picks back up on the next launch.
+    // Still in a session as lockin quits (the Mac logging out or restarting; "Quit anyway" ends it first): noted for the
+    // recap. Next launch it picks back up, or, if its time ran out meanwhile, it's logged as done at the time it ended
+    // (Engine.restoreSession).
     func applicationWillTerminate(_ n: Notification) {
         MainActor.assumeIsolated { Engine.shared.noteQuit() }
     }

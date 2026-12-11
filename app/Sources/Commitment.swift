@@ -103,8 +103,11 @@ extension TodoDoc {
 
     /// A day's open sessions fitted to your energy (see Commitment). Low shortens each one to 25 minutes (remembering
     /// its full length, so a different level gives it back); high cuts anything over 90 minutes into blocks; normal
-    /// leaves them. Finished, started, running, repeating and calendar sessions aren't touched.
-    static func fit(_ items: [Todo], _ level: Commitment?, keep: String? = nil) -> [Todo] {
+    /// (or none set) leaves what you typed in, but cuts a session from the to-do list or the week planner over 90
+    /// minutes too. Finished, started, running, repeating and calendar sessions aren't touched.
+    /// `sweet` (sweet-spot sizing, on by default): with no level, a session lockin sized itself (see Todo.lockinSized)
+    /// over 50 minutes is cut into 30-45-minute pieces; lengths you typed and "until" blocks stay whole.
+    static func fit(_ items: [Todo], _ level: Commitment?, keep: String? = nil, sweet: Bool = true) -> [Todo] {
         func loose(_ t: Todo) -> Bool { !t.isDone && (t.spent ?? 0) == 0 && t.source == nil && t.id != keep }
         return items.flatMap { t -> [Todo] in
             guard loose(t) else { return [t] }
@@ -114,10 +117,10 @@ extension TodoDoc {
             case .small?:
                 if x.minutes > Commitment.lowCap { x.full = x.full ?? x.minutes; x.minutes = Commitment.lowCap }
                 return [x]
-            case .large?:
-                return x.part == nil && x.minutes > Commitment.large.range.upperBound ? cut(x, .large) : [x]
             default:
-                return [x]
+                if level == nil, sweet, x.lockinSized, x.part == nil, x.minutes > Todo.sweetMax { return cut(x, .medium) }
+                let cuts = level == .large || x.lockinSized
+                return cuts && x.part == nil && x.minutes > Commitment.large.range.upperBound ? cut(x, .large) : [x]
             }
         }
     }
