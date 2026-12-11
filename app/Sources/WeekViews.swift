@@ -16,15 +16,8 @@ struct WeekStrip: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.accent).disabled(e.planning || e.weekPlanning)
                 .help("Spreads the work for your to-do list's deadlines over the days before them. Your own sessions stay put")
-                Menu {
-                    ForEach([2.0, 3, 4, 5, 6, 8], id: \.self) { h in
-                        Button("\(Int(h)) hours a day") { e.setWeekHours(h) }
-                    }
-                } label: {
-                    Text("up to \(fmtHours(e.cfg.week_hours ?? 4)) a day").font(.system(size: 12))
-                }
-                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().foregroundStyle(.secondary)
-                .help("The most deadline work Plan my week puts on one day")
+                Text("up to \(fmtMinutes(e.weekCap)) a day").font(.system(size: 12)).foregroundStyle(.secondary)
+                    .help("The most deadline work Plan my week puts on one day: your usual day lately, so the plan matches what you really do")
                 Spacer()
                 if let n = e.nextDeadlineAfterWeek {
                     Label("Next: \(n.title) · \(n.deadlineNote())", systemImage: n.isExam ? "graduationcap" : "flag")
@@ -34,13 +27,11 @@ struct WeekStrip: View {
                     let names = e.weekShort.map { "\($0.0) (\(fmtMinutes($0.1)) short)" }.joined(separator: ", ")
                     Label("\(e.weekShort.count) won't fit in time", systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.flame)
-                        .help("\(names). Raise your hours a day, or start sooner")
+                        .help("\(names). Start sooner, or plan longer days yourself")
                 }
             }
         }
     }
-
-    private func fmtHours(_ h: Double) -> String { h == h.rounded() ? "\(Int(h))h" : String(format: "%.1fh", h) }
 
     private func pill(_ d: PlanDay) -> some View {
         let on = e.planDay == d
@@ -93,7 +84,7 @@ struct DeadlineChips: View {
                     HStack(spacing: 5) {
                         Image(systemName: t.isExam ? "graduationcap.fill" : "flag.fill").font(.system(size: 9.5, weight: .bold))
                         Text(t.title).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
-                        Text(t.isExam ? "today" : (t.due_at.map { "by " + clockLabel($0) } ?? "due")).font(.system(size: 11)).opacity(0.8)
+                        Text(t.isExam ? "today" : (t.due_at.map { "by " + clockLabel($0) + (parsePlanTime($0, day: day.date()).map(e.homeSuffix) ?? "") } ?? "due")).font(.system(size: 11)).opacity(0.8)
                     }
                     .foregroundStyle(Theme.flame)
                     .padding(.horizontal, 9).padding(.vertical, 4)
@@ -130,8 +121,9 @@ struct HabitsRow: View {
                 }
                 .buttonStyle(.plain)
             } else {
+                let week = Habits.weekMinutes(e.routines)   // cached on the log; the floor shouldn't become the ceiling
                 FlowLayout(spacing: 8) {
-                    ForEach(e.habitsToday, id: \.todo.id) { h in chip(h) }
+                    ForEach(e.habitsToday, id: \.todo.id) { h in chip(h, week: week[h.routine.id] ?? 0) }
                 }
             }
             if adding {
@@ -153,7 +145,7 @@ struct HabitsRow: View {
         text = ""; adding = false
     }
 
-    private func chip(_ h: (todo: Todo, routine: Routine, streak: Int)) -> some View {
+    private func chip(_ h: (todo: Todo, routine: Routine, streak: Int), week: Int = 0) -> some View {
         let done = h.todo.isDone
         return HStack(spacing: 8) {
             // The whole chip (circle and name) checks it off. The circle alone is only an outline, and a plain
@@ -172,14 +164,16 @@ struct HabitsRow: View {
                         Text(h.todo.task).font(.system(size: 12.5, weight: .medium)).strikethrough(done).foregroundStyle(done ? .secondary : .primary).lineLimit(1)
                         HStack(spacing: 3) {
                             StreakFire(streak: h.streak, size: 10)
-                            Text((h.streak > 0 ? "\(h.streak) day\(h.streak == 1 ? "" : "s") · " : "") + "\(h.routine.minutes) min").font(.system(size: 10.5)).monospacedDigit()
+                            Text((h.streak > 0 ? "\(h.streak) day\(h.streak == 1 ? "" : "s") · " : "") + "\(Engine.habitFloor)+ min"
+                                 + (week > 0 ? " · \(fmtMinutes(week)) this week" : "") + ((h.routine.after_first ?? false) ? " · after 1st session" : ""))
+                                .font(.system(size: 10.5)).monospacedDigit()
                         }
                         .foregroundStyle(.secondary)
                     }
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain).help(done ? "Not done yet" : "Done for today")
+            .buttonStyle(.plain).help(done ? "Not done yet" : "Done for today. A session counts it at \(Engine.habitFloor) min; \(h.routine.minutes) min is the full length")
             if canLockIn && hover == h.todo.id && !done && e.block == nil {
                 Button("Lock in") { e.startTodo(h.todo) }.buttonStyle(SecondaryButtonStyle())
             }
@@ -190,6 +184,7 @@ struct HabitsRow: View {
                             Button("\(m) min") { e.setHabitMinutes(h.routine.id, m) }.disabled(m == h.routine.minutes)
                         }
                     }
+                    Toggle("After my first session", isOn: Binding(get: { h.routine.after_first ?? false }, set: { e.setHabitAfterFirst(h.routine.id, $0) }))
                     Divider()
                     Button("Stop this habit", role: .destructive) { e.deleteHabit(h.routine.id) }
                 } label: { Image(systemName: "ellipsis").font(.system(size: 11)) }
@@ -208,11 +203,6 @@ struct DaySetupBar: View {
     let day: PlanDay
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                Text("Energy").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                LevelPicker(day: day, compact: true)
-                Spacer(minLength: 0)
-            }
             DayShapeCard(day: day, ask: false)
         }
         .padding(12)

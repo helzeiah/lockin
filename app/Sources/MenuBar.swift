@@ -127,16 +127,8 @@ struct MenuContent: View {
         .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
-    private func quit() {
-        if e.block?.kind == "focus" && e.locked {
-            let a = NSAlert()
-            a.messageText = "Quit lockin mid-session?"
-            a.informativeText = "The session picks back up when lockin opens again, and the quit shows in your recap."
-            a.addButton(withTitle: "Keep going"); a.addButton(withTitle: "Quit")
-            guard a.runModal() == .alertSecondButtonReturn else { return }
-        }
-        NSApp.terminate(nil)
-    }
+    // Mid-session, the app delegate asks first (the "Quit anyway" card), once; no second dialog here.
+    private func quit() { NSApp.terminate(nil) }
 
     private func footerButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
         Button(action: { closePopover(); action() }) {
@@ -174,13 +166,16 @@ struct ChipStyle: ButtonStyle {
 /// Today, the streak and this week in one line; click it for the stats drop-down.
 struct StreakStrip: View {
     @EnvironmentObject var e: Engine
-    @State private var st = Stats()
     var body: some View {
+        // Read on every redraw, not once on appear: the popover's view stays alive, so a copy taken then goes stale.
+        // Cheap: Engine.stats() only reads the log again after it changes.
+        let st = e.stats()
         Button { closePopover(); e.showStats() } label: {
             HStack(spacing: 14) {
                 Label("\(st.todayMinutes)/\(st.goal) min", systemImage: "target")
                     .foregroundStyle(st.todayMinutes >= st.goal ? Theme.accent : .primary)
                 Label("\(st.streak)", systemImage: "flame.fill").foregroundStyle(st.streak > 0 ? Theme.flame : .secondary)
+                    .overlay(alignment: .topTrailing) { if st.freezes > 0 { Image(systemName: "snowflake").font(.system(size: 7, weight: .bold)).foregroundStyle(Theme.info).offset(x: 6, y: -3) } }
                 Label("\(st.weekDaysCounted)/\(st.weekGoal) days", systemImage: "calendar")
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
@@ -191,7 +186,6 @@ struct StreakStrip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onAppear { st = e.stats() }
     }
 }
 

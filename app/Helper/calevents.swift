@@ -19,9 +19,12 @@ let start = cal.date(byAdding: .day, value: offset, to: planDay)!
 let end = cal.date(byAdding: .day, value: days, to: start)!
 let fmt = ISO8601DateFormatter(); fmt.timeZone = .current; fmt.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime, .withDashSeparatorInDate]
 let skip: Set<String> = ["Birthdays", "Siri Suggestions", "Scheduled Reminders"]
+// Titles as the app has them (CalendarFeed): trimmed, "Event" when there's none, so "Ignore today" keys
+// ("title|HH:MM") match in coach.py.
 let events = store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: nil))
     .filter { !skip.contains($0.calendar.title) && $0.calendar.type != .birthday }
-    .map { ["id": $0.eventIdentifier ?? "", "title": $0.title ?? "", "start": fmt.string(from: $0.startDate), "end": fmt.string(from: $0.endDate),
+    .map { ["id": $0.eventIdentifier ?? "", "title": ($0.title ?? "Event").trimmingCharacters(in: .whitespaces),
+            "start": fmt.string(from: $0.startDate), "end": fmt.string(from: $0.endDate),
             "calendar": $0.calendar.title, "allDay": $0.isAllDay, "recurring": $0.hasRecurrenceRules] as [String: Any] }
 let data = try! JSONSerialization.data(withJSONObject: events, options: [])
 print(String(data: data, encoding: .utf8)!)

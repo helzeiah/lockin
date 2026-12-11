@@ -38,8 +38,9 @@ final class RewardScreen {
     func close() {
         guard let w = window else { return }
         window = nil
-        NSAnimationContext.runAnimationGroup({ $0.duration = 0.2; w.animator().alphaValue = 0 }, completionHandler: { Task { @MainActor in w.orderOut(nil) } })
-        TypingFocus.end()
+        // After it's ordered out: while it's still visible (fading), TypingFocus.end() leaves lockin in front.
+        NSAnimationContext.runAnimationGroup({ $0.duration = 0.2; w.animator().alphaValue = 0 },
+                                             completionHandler: { Task { @MainActor in w.orderOut(nil); TypingFocus.end() } })
     }
 }
 
@@ -165,13 +166,16 @@ struct Confetti: View {
 }
 
 extension Engine {
-    /// Everything on today's plan is done and today counts: once a day, +25 XP and the reward screen.
+    /// Everything on today's plan is done and today counts: once a day, +25 XP and the reward screen. Today's minutes
+    /// are read fresh from the log, so a session that just ended (and ticked off the last item) counts whatever order
+    /// it's called in.
     func checkDayDone() {
         let key = "dayDone-" + today()
         let sessions = todos.filter { !$0.isHabit }
-        guard !UserDefaults.standard.bool(forKey: key), !sessions.isEmpty, todos.allSatisfy(\.isDone), todayCounts, block?.kind != "focus" else { return }
+        guard !UserDefaults.standard.bool(forKey: key), !sessions.isEmpty, todos.allSatisfy(\.isDone), finishedToday() >= goal,
+              block?.kind != "focus" else { return }
         UserDefaults.standard.set(true, forKey: key)
-        var entry: [String: Any] = ["type": "plan_done", "day": today(), "ts": logTimestamp(), "sessions": sessions.count]
+        var entry: [String: Any] = ["type": "plan_done", "v": Integrity.version, "day": today(), "ts": logTimestamp(), "sessions": sessions.count]
         entry["task"] = "plan_done:\(today())"
         entry["sig"] = Integrity.sign(entry)
         appendLog(entry)

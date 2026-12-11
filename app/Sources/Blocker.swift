@@ -14,6 +14,10 @@ final class BlockerPanel: NSPanel {
         let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard mods.contains(.command) else { return super.performKeyEquivalent(with: event) }
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        // Editing keys in the "Park an idea" box (there's no Edit menu to route them).
+        let edit: [String: Selector] = ["x": #selector(NSText.cut(_:)), "c": #selector(NSText.copy(_:)), "v": #selector(NSText.paste(_:)),
+                                        "a": #selector(NSText.selectAll(_:)), "z": Selector(("undo:"))]
+        if mods == .command, firstResponder is NSText, let action = edit[key] { NSApp.sendAction(action, to: nil, from: self); return true }
         MainActor.assumeIsolated {
             let e = Engine.shared
             switch (mods, key) {
@@ -91,6 +95,9 @@ func siteDisplayName(_ site: String) -> String {
 struct BlockerCard: View {
     @EnvironmentObject var e: Engine
     @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
+    @State private var parkText = ""
+    @State private var lastBack = Date.distantPast
+    @FocusState private var parkFocused: Bool
 
     private var kind: Blocked.Kind { e.blocked?.kind ?? .site }
     private var isSite: Bool { !(e.blocked?.site ?? "").isEmpty }
@@ -118,8 +125,11 @@ struct BlockerCard: View {
     private var footnote: String {
         let tab = isBrowser && isSite ? "The tab stays open. " : ""
         if e.locked {
-            return kind == .site || isSite ? tab + "Locked mode: no passes."
-                : e.hideIn > 0 ? "Locked mode: hiding \(thing) in \(e.hideIn)…" : "Locked mode: \(thing) is hidden until the session ends."
+            if kind == .site || isSite { return tab + "Locked mode: no passes." }
+            if e.hideIn > 0 { return "Locked mode: hiding \(thing) in \(e.hideIn)…" }
+            // Outside a session (earning free time) there's no session to wait out.
+            return kind == .earn || e.block == nil ? "Locked mode: \(thing) is hidden until you've earned it."
+                                                   : "Locked mode: \(thing) is hidden until the session ends."
         }
         let left = e.passesLeft
         let scope = kind == .earn ? "today" : "this session"
@@ -134,6 +144,7 @@ struct BlockerCard: View {
                     .font(.system(size: 13.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .padding(.top, 6).padding(.bottom, 22)
                 primary
+                if kind != .earn { parkField }
                 HStack(spacing: 8) {
                     if isBrowser && isSite {
                         Button { e.closeBlockedTab() } label: { Text("Close tab").frame(maxWidth: .infinity) }
@@ -198,8 +209,32 @@ struct BlockerCard: View {
                     .font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
             }
         } else {
-            Button { e.backToWork() } label: { Text("Back to work").frame(maxWidth: .infinity) }
-                .buttonStyle(PrimaryButtonStyle(large: true)).keyboardShortcut(.defaultAction)
+            Button { goBack() } label: { Text("Back to work").frame(maxWidth: .infinity) }
+                .buttonStyle(PrimaryButtonStyle(large: true)).keyboardShortcut(parkText.isEmpty ? .defaultAction : nil)
         }
+    }
+
+    /// "Park it": type the idea that pulled you here, Enter puts it on the to-do list (marked parked) and takes you
+    /// back to work. Empty, Enter is just Back to work.
+    private var parkField: some View {
+        TextField("Park an idea for later…", text: $parkText)
+            .textFieldStyle(.plain).font(.system(size: 12.5))
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.06)))
+            .focused($parkFocused)
+            .onSubmit {
+                if e.parkIdea(parkText) != nil { parkText = "" }
+                goBack()
+            }
+            .help("Write it down, get back to it later. It goes on your to-do list as parked.")
+            .padding(.top, 8)
+            .onAppear { parkFocused = true }
+    }
+
+    /// Back to work, once (Enter can reach both the box and the default button).
+    private func goBack() {
+        guard Date().timeIntervalSince(lastBack) > 0.8 else { return }
+        lastBack = Date()
+        e.backToWork()
     }
 }

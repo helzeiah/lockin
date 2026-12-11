@@ -40,7 +40,7 @@ enum TaskMatch {
         return best?.rule
     }
 
-    struct Past { var task: String; var apps: [String]; var used: [String: Int] = [:]; var offline = false }
+    struct Past { var task: String; var apps: [String]; var used: [String: Int] = [:]; var offline = false; var name = "" }
 
     /// Finished and started sessions that recorded their apps, newest first, with the minutes each app really got.
     private static let historyLock = NSLock()
@@ -61,7 +61,7 @@ enum TaskMatch {
                   ["block_end", "block_start"].contains(obj["type"] as? String ?? ""),
                   let task = obj["task"] as? String, !task.isEmpty,
                   let apps = obj["apps"] as? [String], !apps.isEmpty else { continue }
-            out.append(Past(task: task, apps: apps, used: obj["used"] as? [String: Int] ?? [:], offline: obj["offline"] as? Bool ?? false))
+            out.append(Past(task: task, apps: apps, used: obj["used"] as? [String: Int] ?? [:], offline: obj["offline"] as? Bool ?? false, name: obj["name"] as? String ?? ""))
             if out.count >= limit { break }
         }
         return out
@@ -135,6 +135,8 @@ enum TaskMatch {
         let fallback = cfg.lockin_apps ?? []
         if let r = rule(for: task, in: cfg.blocks) {
             let ra = r.apps ?? []
+            if !ra.isEmpty, cfg.learn_apps != false,   // only the rule's apps you really use (LearnedApps.swift)
+               let tight = tightApps(rule: r, task: task, history: history ?? self.history(), cfg: cfg) { return (tight, r.name) }
             return (ra.isEmpty ? fallback : ra, r.name)
         }
         if let l = learned(for: task, history: history ?? self.history(), never: cfg.distractions.apps) { return (l, nil) }
@@ -241,6 +243,8 @@ struct CalEvent: Identifiable, Hashable {
     var recurring: Bool
     var minutes: Int { max(5, Int(end.timeIntervalSince(start) / 60)) }
     var startHHMM: String { hhmm(start) }
+    /// How "Ignore today" remembers it: title and start time, so a class that meets twice a day is two events.
+    var skipKey: String { title + "|" + startHHMM }
 }
 
 /// Today's events, read in-process with EventKit (read-only). Empty without calendar access.

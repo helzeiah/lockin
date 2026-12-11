@@ -118,7 +118,11 @@ struct MainView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(AppBackground())
-            .onDisappear { settings.save(includeKey: false) }
+            // The window (and this model) lasts as long as the app, so the pages catch up with config.json when they
+            // show and whenever it changes under them (setup, "Don't ask again" on the breaks question).
+            .onAppear { settings.reload() }
+            .onReceive(e.$cfg.dropFirst()) { _ in settings.reload() }
+            .onDisappear { settings.save() }   // a pasted API key too
         }
     }
 }
@@ -135,7 +139,7 @@ struct SidebarStreak: View {
                 Text(Rewards.title(level)).font(.system(size: 12, weight: .semibold)).lineLimit(1)
                 HStack(spacing: 4) {
                     Text("Lv \(level) ·").font(.system(size: 10.5, weight: .medium))
-                    StreakFire(streak: st.streak, size: 12)
+                    StreakFire(streak: st.streak, size: 12, freezes: st.freezes)
                     Text("\(st.streak) days").font(.system(size: 10.5)).monospacedDigit()
                 }
                 .foregroundStyle(.secondary).lineLimit(1)

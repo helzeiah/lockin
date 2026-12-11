@@ -17,8 +17,16 @@ enum Paths {
             return d
         }
         let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let d = support.appendingPathComponent("lockin")
+        // `./app/build.sh --dev` builds "lockin dev", which keeps its own folder (Info.plist LockinDataFolder).
+        let folder = (Bundle.main.object(forInfoDictionaryKey: "LockinDataFolder") as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "lockin"
+        let d = support.appendingPathComponent(folder)
         try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        if folder != "lockin", !fm.fileExists(atPath: d.appendingPathComponent("config.json").path) {
+            // A dev build starts from your settings (read only), never from your log, plan or stats.
+            let real = support.appendingPathComponent("lockin/config.json")
+            try? fm.copyItem(at: fm.fileExists(atPath: real.path) ? real : resources.appendingPathComponent("config.example.json"),
+                             to: d.appendingPathComponent("config.json"))
+        }
         if !fm.fileExists(atPath: d.appendingPathComponent("config.json").path) {
             // First launch: copy data from an older install (the app used to be called Focus), else start from the
             // example config. The old folder is left in place.
@@ -77,6 +85,7 @@ struct Preset: Codable, Identifiable, Hashable {
     var strict: Bool? = false
     var id: String { name }
     var short: String { String(name.split(whereSeparator: { " /(".contains($0) }).first ?? Substring(name)) }
+    var check_ins: [CheckIn]? = nil   // silent lines at set minutes into its sessions (see Practice); nil = none
 }
 
 /// A session that repeats: added to the plan on each of its days (1 = Sunday ... 7 = Saturday).
@@ -88,6 +97,7 @@ struct Routine: Codable, Identifiable, Hashable {
     var days: [Int]
     var apps: [String]? = nil
     var habit: Bool? = nil         // a daily habit (typing practice, Spanish): checked off each day, with its own streak
+    var after_first: Bool? = nil   // a habit tied to "after my first session": offered on the session-end card
     var isHabit: Bool { habit ?? false }
 
     var daysLabel: String {
@@ -121,7 +131,9 @@ struct Config: Codable {
     var ai: AISettings? = nil
     var blocking: String? = "hard"       // "hard" = Locked (no passes, blocked apps get hidden) | "cover" = Strict (passes)
     var cover_sound: Bool? = true
-    var stats_goal: Int? = 25            // focused minutes for a day to count toward the streak
+    var stats_goal: Int? = 25            // the daily goal: focused minutes for the ring, "today counts" and its +25 XP
+    var streak_min: Int? = 25            // focused minutes that keep the streak (or one kept session); see Streaks.swift
+    var home_tz: String? = nil           // home time zone ("America/New_York"): shown next to events and deadlines when away
     var stats_week_goal: Int? = 5        // days a week you want to hit that
     var sounds: Bool? = true
     var check_ins: Bool? = true          // "halfway" and "1 minute left" drop out of the notch
@@ -136,10 +148,21 @@ struct Config: Codable {
     var calendar_ignore: [String]? = []  // event titles never asked about
     var day_end: String? = "23:30"       // planned sessions that don't fit before this lose their time
     var routines: [Routine]? = []
-    var earn_until: String? = "plan"     // free time unlocks when "plan" (today's plan done + goal) or "goal" (goal only)
-    var ask_day_shape: Bool? = true      // the morning screen asks about breaks and a finish time (off: never asks)
-    var week_hours: Double? = 4          // the most deadline work the week planner puts on one day (hours)
+    var earn_until: String? = "goal"     // free time unlocks when "goal" (goal only) or "plan" (today's plan done + goal; habits never block it)
+    var ask_day_shape: Bool? = false     // the morning screen asks about breaks and a finish time (off: never asks)
+    var week_hours: Double? = 4          // 3.0.x: the week planner's daily cap (hours). Ignored since 3.1: it follows your usual day (Engine.weekCap)
     var week_plan: Bool? = true          // re-plan the week from your deadlines each morning and when they change
+    var weekly_reset: Bool? = true       // Monday's morning screen starts with a review of last week (see WeekReset.swift)
+    var xp_stakes: Bool? = false         // the morning screen offers to stake 50 XP on starting on time (opt-in)
+    var ask_recurring_events: Bool? = false   // "Lock in?" for repeating calendar events (classes) too; off: one-off events only
+    var learn_apps: Bool? = true         // a task rule's session allows only the apps you really used on similar tasks
+    var resume_last_spot: Bool? = true   // a task's next session reopens the page or app you last worked in
+    var relaunch_guard: Bool? = true     // Locked sessions: lockin comes back if it's force-quit or crashes
+    var menu_countdown: Bool? = true     // "Co-op in 25m" by the menu-bar ring within an hour of a planned start
+    var capacity_guard: Bool? = true     // say when a day's plan is bigger than your usual day, and offer Trim to fit
+    var light_after_big: Bool? = true    // after a 2 hr+ day, the next day is planned light (capped at your usual day)
+    var sweet_spot: Bool? = true         // sessions lockin sized itself over 50 min split into 30-45 min pieces
+    var prime_time: Bool? = true         // hard or often-missed sessions go in the hours you keep sessions best
 
     var aiOn: Bool { !["", "none"].contains(ai?.provider ?? "none") }
     /// Breaks scale with the session: its length ÷ this, or 0 for a fixed length. Configs from before this setting
@@ -189,6 +212,7 @@ struct Todo: Codable, Identifiable, Hashable {
     var missed: Int? = nil           // times its reminder went unanswered or got "Not today"
     var full: Int? = nil             // its length before a low-energy day shortened it
     var auto: Bool? = nil            // put there by the week planner from a deadline; planning the week again replaces it
+    var sized: Bool? = nil           // true: lockin picked its length (sweet-spot sizing may split it); false: you typed it
     var isDone: Bool { done ?? false }
     var isAuto: Bool { auto ?? false }
     /// A daily habit (see Routine.habit): shown in the habits row, not on the timeline.
@@ -230,6 +254,7 @@ struct Todo: Codable, Identifiable, Hashable {
         auto = try? c.decodeIfPresent(Bool.self, forKey: .auto)
         missed = try? c.decodeIfPresent(Int.self, forKey: .missed)
         full = try? c.decodeIfPresent(Int.self, forKey: .full)
+        sized = try? c.decodeIfPresent(Bool.self, forKey: .sized)
     }
 }
 
@@ -299,6 +324,7 @@ struct TodoDoc: Codable {
     var level: Commitment? = nil          // how much you can commit to today; nil = you didn't say (sessions stay as planned)
     var tomorrow_level: Commitment? = nil
     var later: [String: [Todo]]? = nil    // days after tomorrow, by "yyyy-MM-dd" (up to 6 days out)
+    var skip_events: [String]? = nil      // today's calendar events the plan goes through ("title|HH:MM"), "Ignore today"
 
     init(date: String? = "", items: [Todo] = [], chat: [ChatMsg]? = [], backlog: [Todo]? = [], tomorrow: [Todo]? = []) {
         self.date = date; self.items = items; self.chat = chat; self.backlog = backlog; self.tomorrow = tomorrow
@@ -315,6 +341,7 @@ struct TodoDoc: Codable {
         level = try? c.decodeIfPresent(Commitment.self, forKey: .level)
         tomorrow_level = try? c.decodeIfPresent(Commitment.self, forKey: .tomorrow_level)
         later = try? c.decodeIfPresent([String: [Todo]].self, forKey: .later)
+        skip_events = try? c.decodeIfPresent([String].self, forKey: .skip_events)
     }
 
     static func load() -> TodoDoc {
@@ -338,7 +365,7 @@ struct TodoDoc: Codable {
         let t = today(now)
         guard let d = date, !d.isEmpty else { date = t; addRoutines(routines, now: now); return true }
         guard d != t else { return false }
-        var back = Dictionary((backlog ?? []).map { ($0.task.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
+        var back = Dictionary((backlog ?? []).map { ($0.wholeTask.lowercased(), $0) }, uniquingKeysWith: { a, _ in a })
         // Plans for a day that already went by (away for a few days) land in the backlog too.
         let nextDay = DateFormatter.ymd.date(from: d).flatMap { Calendar.current.date(byAdding: .day, value: 1, to: $0) }
         let tomorrowIsToday = nextDay.map { DateFormatter.ymd.string(from: $0) == t } ?? false
@@ -347,15 +374,25 @@ struct TodoDoc: Codable {
         // To-do list tasks aren't leftovers: they're still on the list (the week planner places them again).
         let leftovers = (items.filter { !$0.isDone && $0.source == nil } + (tomorrowIsToday ? [] : (tomorrow ?? [])) + stale.filter { !$0.isDone })
             .filter { $0.task_id == nil }
+        // A task cut into pieces goes back as one: the whole task, with what's left of every piece (a low day's cut
+        // counting its full length).
+        var whole: [String: Todo] = [:]
         for var item in leftovers {
             item.start = ""; item.why = ""; item.from = d
-            back[item.task.lowercased()] = item
+            guard let g = item.group else { back[item.task.lowercased()] = item; continue }
+            let left = max(0, (item.full ?? item.minutes) - (item.spent ?? 0))
+            if whole[g] != nil { whole[g]!.minutes += left; continue }
+            item.task = item.wholeTask; item.minutes = left; item.spent = 0; item.full = nil
+            item.group = nil; item.whole = nil; item.part = nil; item.parts = nil
+            whole[g] = item
         }
-        let cutoff = DateFormatter.ymd.string(from: Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now)
-        backlog = back.values.filter { ($0.from ?? t) >= cutoff }.sorted { ($0.from ?? "") > ($1.from ?? "") }
+        for item in whole.values { back[item.task.lowercased()] = item }
+        // However long you were away: all of it reaches the to-do list.
+        backlog = back.values.sorted { ($0.from ?? "") > ($1.from ?? "") }
         items = tomorrowIsToday ? (tomorrow ?? []) : (laterDays[t] ?? [])
         shape = tomorrowIsToday ? tomorrow_shape : nil
         level = tomorrowIsToday ? tomorrow_level : nil
+        skip_events = nil
         let next = DateFormatter.ymd.string(from: Calendar.current.date(byAdding: .day, value: 1, to: Stats.day(of: now)) ?? now)
         tomorrow = laterDays[next] ?? []
         laterDays = laterDays.filter { $0.key > next }
@@ -382,8 +419,14 @@ struct TodoDoc: Codable {
         tomorrow = TodoDoc.sorted(tomorrow ?? [])
     }
     static func sorted(_ list: [Todo]) -> [Todo] {
-        func key(_ t: Todo) -> (Int, String) { !(t.start ?? "").isEmpty ? (1, t.start ?? "") : (t.isDone ? 0 : 2, "") }
-        return list.enumerated().sorted { a, b in key(a.element) != key(b.element) ? key(a.element) < key(b.element) : a.offset < b.offset }.map(\.element)
+        // Times in plan-day order (see parsePlanTime), so tonight's 00:15 comes after 23:55, not first.
+        let day = Stats.day(of: Date())
+        func key(_ t: Todo) -> (Int, Double) {
+            guard let s = t.start, !s.isEmpty else { return (t.isDone ? 0 : 2, 0) }
+            return (1, parsePlanTime(s, day: day)?.timeIntervalSince1970 ?? .infinity)
+        }
+        return list.enumerated().map { (key: key($0.element), offset: $0.offset, todo: $0.element) }
+            .sorted { ($0.key.0, $0.key.1, $0.offset) < ($1.key.0, $1.key.1, $1.offset) }.map(\.todo)
     }
     func list(_ day: PlanDay) -> [Todo] {
         switch day.offset { case 0: return items; case 1: return tomorrow ?? []; default: return later?[day.key()] ?? [] }
@@ -413,29 +456,42 @@ struct TodoDoc: Codable {
     }
     mutating func remove(_ id: String) { for d in PlanDay.week { edit(d) { $0.removeAll { $0.id == id } } } }
 
+    /// What a session that lost its time says (its `why`, ahead of the note it had): it no longer fits before the
+    /// finish. Unlike other to-dos without a time, it gets one again as soon as there's room, and its note back.
+    static let noRoom = "No room left"
+
     /// The plan follows the day: today's open sessions re-timed in order, none before `from` (rounded up to 5 minutes),
     /// with a break after each (`breakAfter` its minutes) and around `busy` (calendar events). Repeats, calendar sessions and times you
     /// set yourself (while still ahead) keep their time and count as busy too. A session moves later only as far as it
     /// has to, so gaps in the plan absorb a delay. `freed` is the slot a session that finished or started early was
-    /// planned for: the sessions queued right behind it move up, until the first real gap. `last` (a session ended
-    /// early) goes after the rest. Ones that no longer fit before `dayEnd` lose their time; `keep` (the running
-    /// session) and to-dos without a time aren't touched.
+    /// planned for: the sessions queued right behind it (after its break) move up, until the first real gap. `last` (a
+    /// session ended early) goes after the rest. Ones that no longer fit before `dayEnd` lose their time and say so
+    /// (`noRoom`) until there's room again; `keep` (the running session) and other to-dos without a time aren't touched.
+    /// Times are read on the plan day `dayEnd` falls in (see parsePlanTime), so tonight's 00:30 comes after 23:00.
     static func retimed(_ items: [Todo], from: Date, busy: [(Date, Date)], dayEnd: Date, now: Date = Date(),
                         freed: (start: Date, end: Date)? = nil, keep: String? = nil, last: String? = nil,
                         breakAfter: (Int) -> Int = { _ in 5 }, pack: Bool = false) -> [Todo] {
-        func at(_ t: Todo) -> Date? { parseHHMM(t.start ?? "", on: now) }
+        let day = Stats.day(of: dayEnd)   // `now` can't say: tomorrow's is its midnight, which belongs to today
+        func at(_ t: Todo) -> Date? { parsePlanTime(t.start ?? "", day: day) }
         func roundUp(_ d: Date) -> Date { Date(timeIntervalSince1970: (d.timeIntervalSince1970 / 300).rounded(.up) * 300) }
         func fixed(_ t: Todo) -> Bool { t.source != nil || ((t.pinned ?? false) && (at(t).map { $0 >= now } ?? false)) }
+        func waiting(_ t: Todo) -> Bool { (t.why ?? "").hasPrefix(noRoom) && at(t) == nil }
         var taken = busy
         for t in items where !t.isDone && t.id != keep && fixed(t) {
             if let a = at(t) { taken.append((a, a.addingTimeInterval(Double(t.left + breakAfter(t.left)) * 60))) }
         }
-        // Pieces of a cut-up task are timed even before they have a time (right after the piece before them); other
-        // untimed to-dos stay "any time".
+        // Pieces of a cut-up task are timed even before they have a time (right after the piece before them), and so
+        // are sessions waiting for room; other untimed to-dos stay "any time".
         var queue = items.indices.filter { !items[$0].isDone && items[$0].id != keep && !fixed(items[$0])
-                                           && (at(items[$0]) != nil || items[$0].part != nil || items[$0].isAuto) }
+                                           && (at(items[$0]) != nil || items[$0].part != nil || items[$0].isAuto || waiting(items[$0])) }
         if let last, let i = queue.firstIndex(where: { items[$0].id == last }) { queue.append(queue.remove(at: i)) }
-        var out = items, cursor = roundUp(from), pull = freed
+        // Sliding along, the ones waiting for room only take what's left over: they never push a timed one later.
+        if !pack { queue = queue.filter { !waiting(items[$0]) } + queue.filter { waiting(items[$0]) } }
+        // The next session was planned after the freed one's break, so the freed slot runs to the end of that break.
+        var pull = freed.map { f -> (start: Date, end: Date) in
+            (f.start, f.end.addingTimeInterval(Double(breakAfter(Int((f.end.timeIntervalSince(f.start) / 60).rounded()))) * 60))
+        }
+        var out = items, cursor = roundUp(from)
         for i in queue {
             let t = items[i], old = at(t) ?? cursor, len = Double(t.left) * 60, gap = Double(breakAfter(t.left)) * 60
             var s = pack ? cursor : max(old, cursor)   // pack: one after another in the order given, from `from`
@@ -448,9 +504,22 @@ struct TodoDoc: Codable {
                 clear = true
                 for (a, b) in taken where s < b && s.addingTimeInterval(len) > a { s = roundUp(b); clear = false }
             }
-            if s.addingTimeInterval(len) > dayEnd { out[i].start = ""; out[i].pinned = nil; continue }
+            if s.addingTimeInterval(len) > dayEnd {
+                out[i].start = ""; out[i].pinned = nil
+                // Pieces and deadline sessions get retried anyway, and "00:00" is the plan box's "no time yet" (applyEdits),
+                // which stays "any time". Others say so, ahead of the planner's note.
+                if t.part == nil && !t.isAuto && t.start != "00:00" && !(t.why ?? "").hasPrefix(noRoom) {
+                    out[i].why = [noRoom, t.why ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+                }
+                continue
+            }
             if hhmm(s) != t.start { out[i].start = hhmm(s); out[i].pinned = nil }
             cursor = roundUp(s.addingTimeInterval(len + gap))   // starts stay on 5-minute marks whatever the break
+        }
+        // "No room left" only stays on open sessions still waiting for room; the note they had comes back.
+        for i in out.indices where (out[i].why ?? "").hasPrefix(noRoom) && (out[i].isDone || at(out[i]) != nil) {
+            let rest = (out[i].why ?? "").dropFirst(noRoom.count)
+            out[i].why = String(rest.hasPrefix(" · ") ? rest.dropFirst(3) : rest)
         }
         return out
     }
@@ -482,6 +551,9 @@ struct ActiveBlock: Codable {
     var offline: Bool? = nil            // working off the Mac counts this session (paper, a book): away isn't drifting
     var breakEnds: Double? = nil        // on a mid-session break until then (paused); the session comes back after it
     var used: [String: Double]? = nil   // active seconds in each app (on task or neutral): what the task really needs
+    var taskId: String? = nil           // its plan item's to-do list task, so its minutes reach it even after 4am moves the item
+    var day: String? = nil              // the plan day ("yyyy-MM-dd") its counted time since the last carry was done on
+    var carry: [String: Double]? = nil  // counted seconds done on earlier plan days (paused overnight, or past 4am)
     /// Minutes that count: active, plus away time on offline-ok tasks.
     var countedMinutes: Int { Int((((activeSeconds ?? 0) + (offlineSeconds ?? 0)) / 60).rounded()) }
     var tracked: Bool { activeSeconds != nil || offlineSeconds != nil || idleSeconds != nil }
@@ -490,6 +562,23 @@ struct ActiveBlock: Codable {
     func lockedSeconds(at t: Double) -> Double { max(0, min(t, pausedAt ?? t) - started - (pausedSeconds ?? 0)) }
     /// When it ends: while paused, the time it had left counts from `t`.
     func endsAt(_ t: Double) -> Double { pausedAt.map { t + (ends - $0) } ?? ends }
+    /// Focused minutes as they're logged (Stats and the day goal go by them): counted minutes, never more than the time
+    /// locked in, which leaves out paused time and time after it ran out. Untracked (old) sessions: locked-in time less
+    /// time off task.
+    func focusedMinutes(at t: Double) -> Int {
+        let elapsed = Int(lockedSeconds(at: min(t, endsAt(t))) / 60)
+        return tracked ? min(elapsed, countedMinutes) : max(0, elapsed - Int(offSeconds / 60))
+    }
+    /// Those minutes by the plan day they were done on: what was carried to earlier days, the rest on `day` (or `today`).
+    func minutesByDay(at t: Double, today: String) -> [String: Int] {
+        var left = focusedMinutes(at: t), out: [String: Int] = [:]
+        for (d, seconds) in (carry ?? [:]).sorted(by: { $0.key < $1.key }) {
+            let m = min(left, Int((seconds / 60).rounded()))
+            if m > 0 { out[d, default: 0] += m; left -= m }
+        }
+        if left > 0 || out.isEmpty { out[day ?? today, default: 0] += left }
+        return out
+    }
 }
 
 /// The plan day as "yyyy-MM-dd". A day runs 4am to 4am, the same as Stats, so a late night belongs to the day before.
@@ -504,6 +593,7 @@ func logTimestamp(_ d: Date = Date()) -> String {
 func appendLog(_ ev: [String: Any]) {
     var e = ev
     if e["ts"] == nil { e["ts"] = logTimestamp() }
+    if e["tz"] == nil { e["tz"] = utcOffset((e["ts"] as? String).flatMap(Stats.logTime.date(from:)) ?? Date()) }   // "ts" stays local time
     guard let d = try? JSONSerialization.data(withJSONObject: e), var line = String(data: d, encoding: .utf8) else { return }
     line += "\n"
     if let h = try? FileHandle(forWritingTo: Paths.log) {
@@ -516,6 +606,9 @@ struct AppState: Codable {
     var active: ActiveBlock?
     var plan_shown: String?
     var quit_at: Double?
+    var commit: StartCommit? = nil    // the morning screen's "Start at 4:00" (see StartPlan.swift)
+    var gate_again: String? = nil     // the day the morning screen came back for a broken start time (once a day)
+    var week_reset: String? = nil     // the Monday ("yyyy-MM-dd") whose week review was shown
     static func load() -> AppState {
         guard let d = try? Data(contentsOf: Paths.state), let s = try? JSONDecoder().decode(AppState.self, from: d) else { return AppState() }
         return s
@@ -569,6 +662,14 @@ func parseHHMM(_ s: String, on day: Date = Date()) -> Date? {
     let p = s.split(separator: ":").compactMap { Int($0) }
     guard p.count == 2, (0...23).contains(p[0]), (0...59).contains(p[1]) else { return nil }
     return Calendar.current.date(bySettingHour: p[0], minute: p[1], second: 0, of: day)
+}
+/// A plan's "HH:MM" on its plan day, `day` being that day's date (Stats.day(of:), PlanDay.date()). A plan day runs 4am
+/// to 4am (Stats.dayStartsAt), so a time before 4am is that night after midnight, not that morning: on Tuesday's plan
+/// "00:30" is early Wednesday. Use it for times on the plan; parseHHMM reads a time on the calendar date it's given.
+func parsePlanTime(_ s: String, day: Date = Stats.day(of: Date())) -> Date? {
+    guard let t = parseHHMM(s, on: day) else { return nil }
+    guard Calendar.current.component(.hour, from: t) < Stats.dayStartsAt else { return t }
+    return Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: day)).flatMap { parseHHMM(s, on: $0) }
 }
 func hhmm(_ d: Date) -> String {
     let c = Calendar.current.dateComponents([.hour, .minute], from: d)

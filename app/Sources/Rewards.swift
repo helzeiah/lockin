@@ -1,11 +1,15 @@
+import AppKit
 import SwiftUI
 
 // Levels, badges and skins, all worked out from log.jsonl, so there's nothing extra to store or sync.
 //   XP only counts real work: 1 per active minute (on task, typing, clicking or scrolling), half for away time on
-//   offline-ok tasks, paid only for a finished session that was mostly active (+10 on top); +25 for each day real
-//   work hit the goal, +5 for each daily habit done, +25 when a day's whole plan gets done. A session ended early, or
-//   one you sat through idle, earns no XP; its minutes still count in Stats.
-//   Sessions must carry a valid signature (Integrity), so hand-edited log lines earn nothing.
+//   offline-ok tasks, even when a session ends early; +10 more for one that ran its planned length (Stats.kept) mostly
+//   active, once per plan item; +25 for each day whose focused minutes (as Stats counts them, quit sessions left out)
+//   hit the goal in force that day; +5 for each daily habit done (once per habit name a day, at most 3 a day); +25 when
+//   a day's whole plan gets done. Idle time earns nothing, and quitting lockin mid-session (broken) earns no XP; its
+//   minutes still count in Stats. Lines from before v2 (Integrity) are scored the way they were then, so past XP,
+//   levels and badges don't move.
+//   Sessions must carry a valid signature (Integrity), so hand-edited log lines earn nothing, and a copied line counts once.
 //   Levels get steeper as you go (level L starts at 40·L·(L−1) XP: a good day of work is about 250). Skins unlock by level.
 
 struct Badge: Identifiable, Hashable {
@@ -67,6 +71,12 @@ struct XPGain: Hashable {
 struct Rewards {
     var xp = 0
     var badges: [Badge] = []
+    /// What one session's log line earned, so its card can say exactly that.
+    struct Session: Hashable { var sig: String; var worked: Int; var finished: Bool; var today: Bool }
+    var last: Session?        // the newest session in the log
+    var habitXP = 0           // the parts of `xp` from habits and from whole plans done
+    var planXP = 0
+    var stakeXP = 0           // stakes won and lost (StartPlan.swift): +25 / −50
 
     static func levelStart(_ level: Int) -> Int { 40 * level * (level - 1) }
     static func level(of xp: Int) -> Int { var l = 1; while xp >= levelStart(l + 1) { l += 1 }; return l }
@@ -90,33 +100,55 @@ struct Rewards {
 
     static func load(goal: Int = 25) -> Rewards {
         var r = Rewards()
-        let parse = DateFormatter(); parse.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        var dayMinutes: [Date: Int] = [:], kept = 0, totalMin = 0, firstSession: Date?
+        var dayMinutes: [Date: Int] = [:]      // focused minutes by day, as Stats counts them (streaks, big day)
+        var goalMinutes: [Date: Int] = [:]     // the same without quit sessions: what the day's +25 goes by
+        var bonusDays = Set<Date>(), kept = 0, totalMin = 0
         var earned: [String: Date] = [:]
         func earn(_ id: String, _ at: Date) { if earned[id] == nil { earned[id] = at } }
         var gateDays: [Date: Bool] = [:]       // day -> passed without skipping
-        var habits: [String: Bool] = [:]       // "ref|day" -> done
+        var habits: [String: (done: Bool, name: String)] = [:]   // "day|ref" -> that day's last word
         var planDays = Set<String>()           // days the whole plan got done
+        var paidItems = Set<String>(), seen = Set<String>()   // plan items that paid +10; sessions counted (by signature)
+        var current = false                    // a line from this version seen: an unsigned perfect day after it is forged
+        var habitDaysNow = Set<String>()       // days with a habit line logged by this version (the cap applies)
+        var stakes = StakeTally()              // signed stake results, once per stake
         let text = (try? String(contentsOf: Paths.log, encoding: .utf8)) ?? ""
         for line in text.split(separator: "\n") {
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
-                  let ts = (obj["ts"] as? String).flatMap(parse.date(from:)) else { continue }
+                  let ts = (obj["ts"] as? String).flatMap(Stats.logTime.date(from:)) else { continue }
+            if obj["v"] != nil { current = true }
             let day = Stats.day(of: ts)
             switch obj["type"] as? String {
             case "block_end":
-                guard Integrity.valid(obj) else { break }      // unsigned or edited: no XP
+                guard Integrity.valid(obj), let sig = obj["sig"] as? String, seen.insert(sig).inserted else { break }   // unsigned, edited or a copy: no XP
                 let active = obj["active_min"] as? Int ?? 0, offline = obj["offline_min"] as? Int ?? 0
                 let m = active + offline / 2                   // what this session proved
                 let planned = obj["planned_min"] as? Int ?? m
-                let done = obj["completed"] as? Bool == true && m >= max(5, planned / 2)
-                r.xp += done ? m + 10 : 0                      // XP only lands when a session is finished; ending early pays nothing
-                totalMin += m
-                let before = dayMinutes[day, default: 0]
-                dayMinutes[day] = before + m
-                if before < goal && before + m >= goal { r.xp += 25 }
+                let quit = obj["how"] as? String == "quit"     // quitting lockin mid-session: broken, no XP
+                let v2 = obj["v"] != nil
+                // +10: it ran its planned length mostly active, and its plan item hasn't paid already (a 60-minute item
+                // done as six short sessions pays once).
+                let done = Stats.kept(obj) && m >= max(5, planned / 2)
+                let finished = done && (obj["todo"] as? String).map { paidItems.insert($0).inserted } ?? true
+                let worked = quit ? 0 : m
+                r.xp += worked + (finished ? 10 : 0)           // worked minutes always pay
+                // The day goes by focused minutes, like the goal ring, on the days they were done; its +25 leaves quits
+                // out. Before v2 it went by what the session proved, quits in.
+                let parts = v2 ? Stats.split(obj, at: ts) : [(day: day, minutes: m)]
+                totalMin += parts.reduce(0) { $0 + $1.minutes }
+                var madeDay = false
+                for p in parts {
+                    dayMinutes[p.day, default: 0] += p.minutes
+                    guard !(quit && v2) else { continue }
+                    goalMinutes[p.day, default: 0] += p.minutes
+                    // Against the goal in force when it was logged (older lines: today's), once a day.
+                    if goalMinutes[p.day, default: 0] >= max(1, obj["goal"] as? Int ?? goal), bonusDays.insert(p.day).inserted {
+                        r.xp += 25; madeDay = true
+                    }
+                }
+                r.last = Session(sig: sig, worked: worked, finished: finished, today: madeDay)
                 guard done else { break }
                 kept += 1
-                firstSession = firstSession ?? ts
                 earn("first", ts)
                 if kept >= 10 { earn("kept10", ts) }
                 if kept >= 50 { earn("kept50", ts) }
@@ -128,20 +160,34 @@ struct Rewards {
                 if totalMin >= 600 { earn("hours10", ts) }
                 if totalMin >= 6000 { earn("hours100", ts) }
                 if dayMinutes[day, default: 0] >= 240 { earn("bigday", ts) }
-            case "perfect_day": earn("perfect", ts)
-            case "habit":   // +5 for each habit done on a day (the day's last word counts)
+            case "perfect_day":   // signed now; one from before that (no signature, before this version's lines) still counts
+                if Integrity.valid(obj) && obj["task"] as? String == "perfect_day:\(obj["day"] as? String ?? "")" || obj["sig"] == nil && !current {
+                    earn("perfect", ts)
+                }
+            case "habit":   // the day's last word for each habit counts
                 guard Integrity.valid(obj), let ref = obj["ref"] as? String, let d = obj["day"] as? String,
                       obj["task"] as? String == "habit:\(ref):\(d):\(obj["done"] as? Bool ?? false)" else { break }
-                habits[ref + "|" + d] = obj["done"] as? Bool ?? false
+                let name = (obj["name"] as? String ?? ref).lowercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                habits[d + "|" + ref] = (obj["done"] as? Bool ?? false, name)
+                if current { habitDaysNow.insert(d) }
             case "plan_done":   // +25 the first time a day's whole plan is done
                 guard Integrity.valid(obj), let d = obj["day"] as? String, obj["task"] as? String == "plan_done:\(d)" else { break }
                 planDays.insert(d)
             case "gate_passed": if gateDays[day] == nil { gateDays[day] = true }
             case "gate_skipped": gateDays[day] = false
+            case "stake_won", "stake_lost": stakes.count(obj)
             default: break
             }
         }
-        r.xp += 5 * habits.values.filter { $0 }.count + 25 * planDays.count
+        // +5 a habit done: once per habit name a day (deleting one and adding it again doesn't pay twice), at most 3 a
+        // day. Days from before this version: each habit done, as they were scored then.
+        var habitDays: [String: [String]] = [:]
+        for (k, h) in habits where h.done { habitDays[String(k.prefix { $0 != "|" }), default: []].append(h.name) }
+        r.habitXP = 5 * habitDays.reduce(0) { $0 + (habitDaysNow.contains($1.key) ? min(3, Set($1.value).count) : $1.value.count) }
+        r.planXP = 25 * planDays.count
+        r.xp += r.habitXP + r.planXP
+        r.stakeXP = stakes.xp
+        r.xp = max(0, r.xp + stakes.xp)
         // Streak badges: days in a row that hit the goal.
         let cal = Calendar.current
         var run = 0, prev: Date?
@@ -372,15 +418,35 @@ struct StreakFire: View {
     var streak: Int
     var size: CGFloat = 22
     var fixedTime: Double? = nil      // render one frame (previews and screenshots) instead of animating
+    var freezes = 0                   // streak freezes held (see Streaks.swift): a small snowflake on the flame
+    var bare = false                  // just the flame: LiveFlame's frames, which sit inside a StreakFire already
+    /// The frame small flames hold.
+    static let stillFrame = 0.9
 
     var body: some View {
         Group {
             if streak < 3 { unlit }
-            else if let t = fixedTime { fire(t) }
-            else { TimelineView(.animation(minimumInterval: 1 / 30)) { ctx in fire(ctx.date.timeIntervalSinceReferenceDate) } }
+            // Small ones (the sidebar, habit chips, the morning screen's streak) are one still frame, and bigger ones
+            // flicker at 10fps: each animated flame redraws two shadows, a hue shift and its embers every frame, and
+            // the sidebar's is on screen whenever the window is.
+            else if let t = fixedTime ?? (size <= 15 ? StreakFire.stillFrame : nil) { fire(t) }
+            // The flicker runs in its own small hosting view (LiveFlame), so a frame redraws the flame and nothing
+            // else, and it stops whenever its window isn't on screen (closed, hidden, minimized or covered).
+            else { LiveFlame(streak: streak, size: size) }
         }
         .frame(width: size, height: size)
-        .help(streak == 0 ? "No streak. Hit today's goal to light it." : streak < 3 ? "\(streak)-day streak. 3 days lights the fire." : "\(streak)-day streak")
+        .overlay(alignment: .bottomTrailing) {
+            if freezes > 0 && !bare {
+                Image(systemName: "snowflake").font(.system(size: max(6, size * 0.42), weight: .bold)).foregroundStyle(Color(red: 0.55, green: 0.82, blue: 1))
+                    .shadow(color: .black.opacity(0.5), radius: 1).offset(x: size * 0.12, y: size * 0.04)
+            }
+        }
+        .help(bare ? "" : tip)
+    }
+
+    private var tip: String {
+        (streak == 0 ? "No streak. Keep today to light it." : streak < 3 ? "\(streak)-day streak. 3 days lights the fire." : "\(streak)-day streak")
+              + (freezes > 0 ? " · \(freezes) freeze\(freezes == 1 ? "" : "s") banked: covers a second missed day" : "")
     }
 
     private var unlit: some View {
@@ -443,6 +509,81 @@ struct StreakFire: View {
 }
 
 /// Sparks drifting up out of the fire.
+/// The animated streak flame, drawn by its own NSHostingView. A TimelineView inside the main window made every frame
+/// (10 a second) lay out the whole window again, and it kept going after the window closed, since the window is only
+/// hidden: about a third of a CPU core with nothing on screen. Here a frame touches only this view, and the clock
+/// pauses while the window isn't visible.
+struct LiveFlame: NSViewRepresentable {
+    var streak: Int
+    var size: CGFloat
+    func makeNSView(context: Context) -> FlameHost { FlameHost(streak: streak, size: size) }
+    func updateNSView(_ v: FlameHost, context: Context) { v.set(streak: streak, size: size) }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: FlameHost, context: Context) -> CGSize? { CGSize(width: size, height: size) }
+}
+
+/// Whether the flame should move, and what it shows.
+@MainActor final class FlameClock: ObservableObject {
+    @Published var running = false
+    @Published var streak = 0
+    @Published var size: CGFloat = 22
+}
+
+struct FlameFrames: View {
+    @ObservedObject var clock: FlameClock
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 10, paused: !clock.running)) { ctx in
+            StreakFire(streak: clock.streak, size: clock.size, fixedTime: ctx.date.timeIntervalSinceReferenceDate, bare: true)
+        }
+    }
+}
+
+final class FlameHost: NSHostingView<FlameFrames> {
+    private let clock: FlameClock
+    private var observers: [NSObjectProtocol] = []
+
+    init(streak: Int, size: CGFloat) {
+        let c = FlameClock(); c.streak = streak; c.size = size
+        clock = c
+        super.init(rootView: FlameFrames(clock: c))
+        sizingOptions = []
+    }
+    required init(rootView: FlameFrames) { clock = rootView.clock; super.init(rootView: rootView) }
+    @MainActor required dynamic init?(coder: NSCoder) { fatalError("not used") }
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
+
+    func set(streak: Int, size: CGFloat) {
+        if clock.streak != streak { clock.streak = streak }
+        if clock.size != size { clock.size = size }
+    }
+
+    // Clicks and tooltips belong to the StreakFire around it.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        if let w = window {
+            for n in [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
+                      NSWindow.didDeminiaturizeNotification, NSWindow.willCloseNotification] {
+                observers.append(NotificationCenter.default.addObserver(forName: n, object: w, queue: .main) { [weak self] _ in
+                    // after the change has happened (a closing window is still visible while it notifies)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { self?.updateRunning() } }
+                })
+            }
+        }
+        updateRunning()
+    }
+    override func viewDidHide() { super.viewDidHide(); updateRunning() }
+    override func viewDidUnhide() { super.viewDidUnhide(); updateRunning() }
+
+    private func updateRunning() {
+        let on = window.map { $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible) } ?? false
+        let run = on && !isHiddenOrHasHiddenAncestor
+        if clock.running != run { clock.running = run }
+    }
+}
+
 struct Embers: View {
     var t: Double
     var count: Int

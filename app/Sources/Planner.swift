@@ -14,22 +14,40 @@ final class Planner {
         e.plannerTab = tab
         if let day { e.planDay = day }
         e.reloadTodos()
-        if let w = window { w.show(); return }
+        if let w = window {
+            if !hosted { host(in: w) }
+            w.show(); return
+        }
         let w = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 860, height: 720),
                          styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.isMovableByWindowBackground = true
         w.isReleasedWhenClosed = false
-        w.minSize = NSSize(width: 720, height: 520)
-        let host = NSHostingView(rootView: MainView().environmentObject(e))
-        // Only the minimum size comes from the content. Otherwise a long scrolling list (the plan, the to-do list)
-        // asks for its whole height and the window grows past the top of the screen.
-        host.sizingOptions = [.minSize]
-        w.contentView = host
+        w.minSize = NSSize(width: 720, height: 520)     // the same as MainView's own minimum
+        host(in: w)
         w.center()
         window = w
+        // A closed window is only hidden (it keeps its size and place), so its content goes with it: otherwise the
+        // whole Today page keeps updating with every change in lockin while nobody can see it.
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self, let w = self.window, !w.isVisible else { return }
+                w.contentView = NSView(); self.hosted = false
+            } }
+        }
         w.show()
+    }
+
+    private var hosted = false
+    private func host(in w: NSWindow) {
+        let host = NSHostingView(rootView: MainView().environmentObject(Engine.shared))
+        // No sizing from the content: working out its minimum size meant laying out the whole page again after every
+        // update (the window's minSize above does that job), and a long scrolling list would ask for its whole height
+        // and grow the window past the top of the screen.
+        host.sizingOptions = []
+        w.contentView = host
+        hosted = true
     }
 }
 
@@ -166,10 +184,11 @@ struct TodayView: View {
                     Text(day.name).font(.system(size: 28, weight: .bold)).tracking(-0.5)
                 }
                 Spacer()
+                if !day.isLater { LightDayToggle(day: day) }
                 if day == .today {
                     let st = e.stats()
                     HStack(spacing: 18) {
-                        StreakBadge(streak: st.streak)
+                        StreakBadge(streak: st.streak, freezes: st.freezes)
                         GoalRing(minutes: st.todayMinutes, goal: st.goal, size: 50)
                     }
                 }
@@ -235,7 +254,11 @@ struct TodayView: View {
                     Button("Fill from to-do list") { e.fillFromList(day) }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(Theme.accent)
                         .disabled(e.planning).help("Fill the free time with the most important tasks on your to-do list")
                 }
-                if !items.isEmpty { Button("Clear \(day.phrase)") { e.clearDay(day) }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary) }
+                // A hold, not a click: there's no undo. It takes the open sessions (and today's chat); done ones,
+                // habits and repeating sessions stay.
+                if items.contains(where: { !$0.isDone && !$0.isRoutine }) || (day == .today && e.cfg.aiOn && !e.chat.isEmpty) {
+                    HoldButton(label: "Hold to clear \(day.phrase)", seconds: 2) { e.clearDay(day) }
+                }
             }
         }
         .padding(.horizontal, 24).padding(.top, 10).padding(.bottom, 18)
@@ -243,12 +266,7 @@ struct TodayView: View {
 
     @ViewBuilder private var summary: some View {
         let open = items.filter { !$0.isDone && !$0.isHabit }
-        if !open.isEmpty {
-            let mins = open.reduce(0) { $0 + $1.left }
-            let end = open.compactMap { t -> Date? in parseHHMM(t.start ?? "").map { $0.addingTimeInterval(Double(t.left * 60)) } }.max()
-            Text("\(open.count) session\(open.count == 1 ? "" : "s") · \(fmtMinutes(mins))" + (end.map { day == .today ? " · done around \($0.formatted(date: .omitted, time: .shortened))" : "" } ?? ""))
-                .font(.system(size: 11.5)).foregroundStyle(.secondary).monospacedDigit()
-        }
+        if !open.isEmpty { PlanSummary(day: day) }   // see Capacity.swift: "done around", your usual day, Trim to fit
     }
 }
 
@@ -312,7 +330,7 @@ struct TodoRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            TimeButton(t: t, label: t.isDone ? "" : day.isLater ? "" : (clockLabel(t.start).isEmpty ? "anytime" : clockLabel(t.start)))
+            TimeButton(t: t, day: day, label: t.isDone ? "" : day.isLater ? "" : (clockLabel(t.start).isEmpty ? "anytime" : clockLabel(t.start)))
                 .frame(width: 66, alignment: .trailing)
             Button { e.setDone(t.id, !t.isDone) } label: {
                 ZStack {
@@ -335,8 +353,10 @@ struct TodoRow: View {
                 HStack(spacing: 8) {
                     Text(!t.isDone && (t.spent ?? 0) > 0 ? "\(t.left) of \(t.minutes) min left" : "\(t.minutes) min")
                     if !t.block.isEmpty { Text(t.block).foregroundStyle(.tertiary) }
+                    LearnedAppsNote(t: t)
                     if let why = t.why, !why.isEmpty { Text(why).foregroundStyle(t.isAuto ? AnyShapeStyle(Theme.flame.opacity(0.9)) : AnyShapeStyle(.tertiary)) }
                     if let n = t.missed, n > 0, !t.isDone { Text(n == 1 ? "missed once" : "missed \(n)×").foregroundStyle(Theme.danger) }
+                    if t.group != nil, !t.isDone { PiecesChip(t: t, day: day) }   // "2 × 40": tap to join the pieces
                 }
                 .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -353,7 +373,7 @@ struct TodoRow: View {
                 AppPicker(selected: Binding(get: { t.apps ?? [] }, set: { e.updateTodo(t.id, apps: $0) }))
             }
             if !t.isDone {   // kept in place while not hovered, so its popover stays open when the mouse moves onto it
-                SmallestStepButton(task: t.wholeTask, taskId: t.task_id, spent: t.spent ?? 0, apps: t.apps).opacity(hover ? 1 : 0).allowsHitTesting(hover)
+                SmallestStepButton(task: t.wholeTask, taskId: t.task_id, spent: t.spent ?? 0, apps: t.apps, todoId: t.id).opacity(hover ? 1 : 0).allowsHitTesting(hover)
             }
             if hover {
                 Button { editingId = t.id } label: { Image(systemName: "pencil").font(.system(size: 11.5)) }
@@ -369,6 +389,13 @@ struct TodoRow: View {
         .padding(.vertical, 9).padding(.horizontal, 12)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover ? Color.primary.opacity(0.045) : .clear))
         .onHover { hoverId = $0 ? t.id : (hoverId == t.id ? nil : hoverId) }
+        .contextMenu {   // the hover actions, for a right-click
+            if day == .today && !t.isDone && e.block == nil { Button("Lock in") { e.startTodo(t); NSApp.keyWindow?.close() } }
+            Button(t.isDone ? "Mark not done" : "Mark done") { e.setDone(t.id, !t.isDone) }
+            Button("Edit") { editingId = t.id }
+            Divider()
+            Button("Remove", role: .destructive) { e.deleteTodo(t.id) }
+        }
         .animation(.easeOut(duration: 0.12), value: hoverId)
     }
 }
@@ -378,42 +405,61 @@ struct EventRow: View {
     let ev: CalEvent
     @State private var hover = false
     var body: some View {
-        let ignored = e.isIgnored(ev)
+        let ignored = e.isIgnored(ev), skipped = e.isSkipped(ev), upcoming = ev.end > Date()
         HStack(spacing: 12) {
-            Text(ev.start.formatted(date: .omitted, time: .shortened))
-                .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.tertiary)
-                .frame(width: 66, alignment: .trailing)
-            Image(systemName: "calendar").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.info)
-                .frame(width: 20, height: 20).padding(4)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(ev.title).font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1)
-                Text("Calendar · until \(ev.end.formatted(date: .omitted, time: .shortened))" + (ignored ? " · won't ask" : ev.recurring ? " · repeats" : ""))
-                    .font(.system(size: 12)).foregroundStyle(.tertiary)
+            Group {   // only the event fades when skipped or ignored: its buttons stay readable ("Back on the plan")
+                Text(ev.start.formatted(date: .omitted, time: .shortened))
+                    .font(.system(size: 12, weight: .medium, design: .rounded)).monospacedDigit().foregroundStyle(.tertiary)
+                    .frame(width: 66, alignment: .trailing)
+                Image(systemName: "calendar").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.info)
+                    .frame(width: 20, height: 20).padding(4)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(ev.title).font(.system(size: 14)).foregroundStyle(.secondary).lineLimit(1).strikethrough(skipped)
+                    Text("Calendar" + e.homeSuffix(ev.start) + " · until \(ev.end.formatted(date: .omitted, time: .shortened))" + (skipped ? " · planning through it today" : ignored ? " · won't ask" : ev.recurring ? " · repeats" : ""))
+                        .font(.system(size: 12)).foregroundStyle(.tertiary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if hover && ev.end > Date() {
-                if !ignored {
+            .opacity(skipped ? 0.45 : ignored ? 0.6 : 1)
+            if hover && upcoming {
+                Button(skipped ? "Back on the plan" : "Ignore today") { e.setSkipped(ev, !skipped) }
+                    .buttonStyle(.plain).font(.system(size: 11.5, weight: .medium)).foregroundStyle(Theme.accent)
+                    .help(skipped ? "Plan around this event again" : "Let the planner put sessions over this event, just for today")
+                if !ignored && !skipped {
                     Button("Don't ask for this") { e.ignoreEvent(ev.title) }.buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
                 if e.block == nil {
-                    Button("Lock in") {
-                        let mins = max(5, Int(ev.end.timeIntervalSince(max(Date(), ev.start)) / 60))
-                        e.startSession(task: ev.title, minutes: mins)
-                    }
-                    .buttonStyle(SecondaryButtonStyle())
+                    Button("Lock in", action: lockIn).buttonStyle(SecondaryButtonStyle())
                 }
             }
         }
         .padding(.vertical, 9).padding(.horizontal, 12)
-        .opacity(ignored ? 0.6 : 1)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover ? Color.primary.opacity(0.045) : .clear))
+        // Hover follows hit-testing: without a shape only the text and the buttons count, so the buttons vanished
+        // on the way to them.
+        .contentShape(Rectangle())
         .onHover { hover = $0 }
+        .contextMenu {
+            if upcoming {
+                Button(skipped ? "Back on the plan" : "Ignore today") { e.setSkipped(ev, !skipped) }
+                if !ignored && !skipped { Button("Don't ask for this") { e.ignoreEvent(ev.title) } }
+                if e.block == nil { Button("Lock in", action: lockIn) }
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: hover)
+    }
+
+    private func lockIn() {
+        let mins = max(5, Int(ev.end.timeIntervalSince(max(Date(), ev.start)) / 60))
+        e.startSession(task: ev.title, minutes: mins)
     }
 }
 
 // MARK: - Adding
 
-/// The one box for planning. Without AI it reads "leetcode 45, co-op 90 at 2pm" itself (and shows what it read as you
-/// type); with the AI planner on, the same text goes to the AI, which can also edit the plan ("free at 8 now").
+/// The one box for planning. It reads plain English itself ("leetcode 45, co-op 90 at 2pm", "done essay", "push emails
+/// to tomorrow", "free at 8") and shows what it will do as you type; with the AI planner on, the same text goes to the
+/// AI. What you've typed stays with its day (Today, Tomorrow…) until you send it.
 struct QuickAddField: View {
     @EnvironmentObject var e: Engine
     var day: PlanDay
@@ -421,10 +467,26 @@ struct QuickAddField: View {
     var placeholder = "Add a session…"
     @State private var text = ""
     @FocusState private var focused: Bool
+    /// Typed but not sent, by day: switching days or closing the window keeps it. And what was last sent, by day, so a
+    /// failed AI call can put it back.
+    @MainActor static var drafts: [String: String] = [:], sent: [String: String] = [:]
 
-    private var preview: [PlanCommand] { e.cfg.aiOn ? [] : PlanParser.commands(text) }
+    /// What the plan box will do, for the chips: its own reading, unless the AI planner gets the line (the Apple
+    /// planner applies what it can read itself without the model, so those show too).
+    private var preview: (habits: [String], ops: [PlanOp]) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, Practice.solved(t) == nil else { return ([], []) }
+        let typed = day.isLater || !e.cfg.aiOn
+        guard typed || e.cfg.ai?.provider == "apple" else { return ([], []) }
+        let parts = Engine.habitParts(t)
+        let ops = parts.rest.contains(where: { $0.isLetter || $0.isNumber })
+            ? PlanOps.direct(parts.rest, items: e.list(day), clock: e.planClock(day), lenient: typed,
+                             current: day == .today ? e.block?.todoId : nil, today: day == .today) ?? [] : []
+        return (parts.habits, ops)
+    }
 
     var body: some View {
+        let shown = preview
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .bottom, spacing: 10) {
                 Image(systemName: "plus").font(.system(size: 13, weight: .bold)).foregroundStyle(Theme.accent).padding(.bottom, 3)
@@ -438,68 +500,103 @@ struct QuickAddField: View {
                         Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(.black.opacity(0.85))
                             .frame(width: 26, height: 26).background(Circle().fill(text.isEmpty ? Color.secondary.opacity(0.35) : Theme.accent))
                     }
-                    .buttonStyle(.plain).disabled(text.trimmingCharacters(in: .whitespaces).isEmpty).keyboardShortcut(.return, modifiers: [])
+                    .buttonStyle(.plain).disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .keyboardShortcut(focused ? KeyboardShortcut(.return, modifiers: []) : nil)   // only while you're typing here
                 }
             }
             .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.06)))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(focused ? Theme.accent.opacity(0.7) : Theme.hairline, lineWidth: 1))
-            if !preview.isEmpty {
-                PlanPreviewChips(commands: preview, day: day)
+            if !shown.ops.isEmpty || !shown.habits.isEmpty {
+                PlanPreviewChips(ops: shown.ops, habits: shown.habits, day: day)
             } else if let note = e.planNote {
-                Label(note, systemImage: "checkmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(2)
+                Label(note, systemImage: "checkmark.circle.fill").font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(3)
             } else {
-                Text(e.planning ? (e.cfg.aiOn ? "Planning…" : "Adding…")
-                     : e.cfg.aiOn ? "Return sends it to the AI planner · it sees your plan and calendar"
+                Text(e.planning ? (e.cfg.aiOn && !day.isLater ? "Planning…" : "Adding…")
+                     : e.cfg.aiOn && !day.isLater ? "Return sends it to the AI planner · it sees your plan and calendar"
                                   : "Return applies it · try: done leetcode · essay at 3pm · push emails to tomorrow · free at 8")
                     .font(.system(size: 11.5)).foregroundStyle(.tertiary)
             }
         }
-        .onAppear { if autoFocus { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { focused = true } } }
+        .onAppear {
+            if text.isEmpty { text = QuickAddField.drafts[day.rawValue] ?? "" }
+            if autoFocus { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { focused = true } }
+        }
+        .onChange(of: text) { _, t in QuickAddField.drafts[day.rawValue] = t }
+        .onChange(of: day) { _, d in text = QuickAddField.drafts[d.rawValue] ?? "" }
+        .onChange(of: e.planError) { _, err in   // the AI couldn't do it: what you sent comes back to try again
+            if err != nil, text.isEmpty, let s = QuickAddField.sent[day.rawValue] { text = s }
+        }
     }
 
     private func send() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !e.planning else { return }
+        QuickAddField.sent[day.rawValue] = t
         text = ""
-        if e.cfg.aiOn { e.sendToPlanner(t, day: day) } else { e.applyTyped(t, day: day) }
+        e.sendToPlanner(t, day: day)
     }
 }
 
-/// What the plan box will do with what you've typed, as chips (no AI): add, done, move, tomorrow, remove, re-time.
+/// What the plan box will do with what you've typed, as chips: add, done, move, tomorrow, remove, re-time, reorder, and
+/// what it can't do (a note).
 struct PlanPreviewChips: View {
     @EnvironmentObject var e: Engine
-    var commands: [PlanCommand]
+    var ops: [PlanOp]
+    var habits: [String] = []
     var day: PlanDay
-    /// How a typed line will be applied, as a chip: icon, text, detail.
-    private func chip(_ c: PlanCommand) -> (String, String, String) {
-        switch c {
-        case .add(let p):
-            if let s = p.start, p.minutes == nil, let t = e.match(p.task, in: e.list(day), open: true) { return ("clock.arrow.circlepath", t.task, "→ \(clockLabel(e.adjusted(s, day)))") }
-            return ("plus", p.task, [p.minutes.map { "\($0)m" } ?? "45m", p.start.map(clockLabel) ?? (day == .today ? "next open" : "")].filter { !$0.isEmpty }.joined(separator: " · "))
-        case .done(let q): return ("checkmark", e.match(q, in: e.list(day), open: true)?.task ?? q, "done")
-        case .remove(let q): return ("xmark", e.match(q, in: e.list(day), open: false)?.task ?? q, "remove")
-        case .move(let q, let s): return ("clock.arrow.circlepath", e.match(q, in: e.list(day), open: true)?.task ?? q, "→ \(clockLabel(e.adjusted(s, day)))")
-        case .tomorrow(let q): return ("arrow.right", e.match(q, in: e.todos, open: true)?.task ?? q, "→ tomorrow")
-        case .resize(let q, let m): return ("timer", e.match(q, in: e.list(day), open: true)?.task ?? q, "\(m) min")
-        case .startFrom(let s): return ("arrow.down.to.line", "Re-time what's left", "from \(clockLabel(e.adjusted(s, day)))")
+
+    private func when(_ s: String) -> String { clockLabel(s).isEmpty ? s : clockLabel(s) }
+    private func by(_ m: Int) -> String { fmtMinutes(abs(m)) }
+    /// How an edit will be applied: icon, text, detail.
+    private func chip(_ o: PlanOp) -> (icon: String, title: String, detail: String) {
+        switch o.action {
+        case "add":
+            let mins = "\(o.minutes > 0 ? o.minutes : Estimate.session(o.item)) min"
+            let at = !o.time.isEmpty ? when(o.time) : !o.due.isEmpty ? "by " + when(o.due) : day.isLater ? "" : "next open"
+            return ("plus", o.item, [mins, at].filter { !$0.isEmpty }.joined(separator: " · "))
+        case "add_tomorrow":
+            return ("arrow.right", o.item, "tomorrow" + (o.time.isEmpty ? "" : " " + when(o.time)) + (o.minutes > 0 ? " · \(o.minutes) min" : ""))
+        case "tomorrow": return ("arrow.right", o.item, "→ tomorrow" + (o.time.isEmpty ? "" : " " + when(o.time)))
+        case "rest_tomorrow": return ("arrow.right", "What's left", "→ tomorrow")
+        case "done": return ("checkmark", o.item, "done")
+        case "not_done": return ("arrow.uturn.backward", o.item, "not done")
+        case "remove": return ("xmark", o.item, "remove")
+        case "move": return ("clock.arrow.circlepath", o.item, "→ \(when(o.time))")
+        case "shift": return ("clock.arrow.circlepath", o.item, "\(by(o.minutes)) \(o.minutes < 0 ? "earlier" : "later")")
+        case "resize": return ("timer", o.item, "\(o.minutes) min")
+        case "extend": return ("timer", o.item, "\(o.minutes < 0 ? "−" : "+")\(by(o.minutes))")
+        case "shift_all": return ("arrow.down.to.line", "Everything left", "\(by(o.minutes)) \(o.minutes < 0 ? "earlier" : "later")")
+        case "free": return ("arrow.down.to.line", "Re-time what's left", "from \(when(o.time))")
+        case "catch_up": return ("arrow.down.to.line", "Late sessions", "from now")
+        case "first": return ("arrow.up.to.line", o.item, "next")
+        case "last": return ("arrow.down.to.line", o.item, "last")
+        case "before", "after": return ("arrow.up.arrow.down", o.item, "\(o.action) \(o.other)")
+        case "swap": return ("arrow.left.arrow.right", o.item, "⇄ \(o.other)")
+        case "note": return ("info.circle", o.item, "")
+        default: return ("questionmark", o.item, o.action)
         }
     }
 
-
     var body: some View {
         FlowLayout(spacing: 6) {
-            ForEach(Array(commands.enumerated()), id: \.offset) { _, c in
-                let (icon, title, detail) = chip(c)
-                HStack(spacing: 5) {
-                    Image(systemName: icon).font(.system(size: 9.5, weight: .bold)).foregroundStyle(Theme.accent)
-                    Text(title).font(.system(size: 11.5, weight: .medium)).lineLimit(1)
-                    Text(detail).font(.system(size: 11, design: .rounded)).foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(Capsule().fill(Theme.accent.opacity(0.14)))
+            ForEach(Array(habits.enumerated()), id: \.offset) { _, h in
+                pill("arrow.triangle.2.circlepath", h, "every day", note: false)
+            }
+            ForEach(Array(ops.enumerated()), id: \.offset) { _, o in
+                let c = chip(o)
+                pill(c.icon, c.title, c.detail, note: o.action == "note")
             }
         }
+    }
+    private func pill(_ icon: String, _ title: String, _ detail: String, note: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon).font(.system(size: 9.5, weight: .bold)).foregroundStyle(note ? Color.secondary : Theme.accent)
+            Text(title).font(.system(size: 11.5, weight: note ? .regular : .medium)).foregroundStyle(note ? .secondary : .primary).lineLimit(note ? 2 : 1)
+            if !detail.isEmpty { Text(detail).font(.system(size: 11, design: .rounded)).foregroundStyle(.secondary).lineLimit(1) }
+        }
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Capsule().fill(note ? Color.primary.opacity(0.06) : Theme.accent.opacity(0.14)))
     }
 }
 
@@ -535,7 +632,7 @@ struct TodoEditor: View {
             TextField("What are you doing? e.g. Problem set 4", text: $task)
                 .textFieldStyle(.roundedBorder).focused($taskFocused).onSubmit(save)
             HStack(spacing: 14) {
-                Stepper("\(minutes) min", value: $minutes, in: 5...240, step: 5).fixedSize()
+                Stepper("\(minutes) min", value: $minutes, in: 5...480, step: 5).fixedSize()   // what a session can be ("thesis 5h")
                 if day.isLater {
                     EmptyView()
                 } else if timed {
@@ -693,6 +790,7 @@ struct AppPicker: View {
 struct TimeButton: View {
     @EnvironmentObject var e: Engine
     let t: Todo
+    var day: PlanDay = .today
     let label: String
     @State private var editing = false
     @State private var pick = Date()
@@ -706,11 +804,13 @@ struct TimeButton: View {
             VStack(alignment: .leading, spacing: 10) {
                 DatePicker("Starts", selection: $pick, displayedComponents: .hourAndMinute)
                 HStack {
-                    Button("Soonest") {
-                        let id = t.id, m = t.minutes
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            let s = soonestSlot(minutes: m, skip: id)
-                            DispatchQueue.main.async { if let d = parseHHMM(s) { pick = d } }
+                    if day == .today {   // the helper's soonest slot is in today's gaps, from now
+                        Button("Soonest") {
+                            let id = t.id, m = t.minutes
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                let s = soonestSlot(minutes: m, skip: id)
+                                DispatchQueue.main.async { if let d = parseHHMM(s) { pick = d } }
+                            }
                         }
                     }
                     Button("Any time") { e.updateTodo(t.id, start: ""); editing = false }
@@ -742,7 +842,8 @@ struct DayShapeCard: View {
     private var dayDate: Date { day == .today ? Date() : tomorrowDate() }
 
     var body: some View {
-        Group { if editing || (shape == nil && ask && (e.cfg.ask_day_shape ?? true)) { form } else if shape == nil { prompt } else { summary } }
+        // Off (the default), the morning screen leaves it out; breaks and a finish time can still be set from Today.
+        Group { if editing || (shape == nil && ask && (e.cfg.ask_day_shape ?? false)) { form } else if shape == nil { if !ask { prompt } } else { summary } }
             .onAppear(perform: load)
             .onChange(of: day) { _, _ in editing = false; load() }
     }
@@ -796,12 +897,15 @@ struct DayShapeCard: View {
                 DatePicker("", selection: $finish, displayedComponents: .hourAndMinute).labelsHidden().disabled(!hasFinish)
             }
             HStack {
+                // Opened by hand (Today, or "Change"), it can always be closed again without answering.
+                if editing { Button("Cancel") { editing = false }.buttonStyle(SecondaryButtonStyle()) }
                 if shape == nil {
-                    Button("Skip") { e.setShape(DayShape(), day: day) }.buttonStyle(SecondaryButtonStyle())
+                    // "No long break" for this day only: not remembered as your usual answer.
+                    Button("Skip") { e.setShape(DayShape(), day: day, remember: false); editing = false }.buttonStyle(SecondaryButtonStyle())
                     Button("Don't ask again") { e.setAskDayShape(false); editing = false }
                         .buttonStyle(.plain).font(.system(size: 11.5)).foregroundStyle(.secondary)
                         .help("The morning screen stops asking. You can still set breaks from Today, or turn the question back on in Goals & schedule")
-                } else { Button("Cancel") { editing = false }.buttonStyle(SecondaryButtonStyle()) }
+                }
                 Spacer()
                 Button("Save", action: save).buttonStyle(PrimaryButtonStyle())
                     .help("Your plan moves to fit around your breaks and finish time")
@@ -827,38 +931,5 @@ struct DayShapeCard: View {
         let list = breaks.sorted { $0.start < $1.start }.map { DayShape.Break(start: hhmm($0.start), minutes: $0.minutes) }
         e.setShape(DayShape(breaks: list, finish: hasFinish ? hhmm(finish) : nil), day: day)
         editing = false
-    }
-}
-
-/// "How much can you commit to today?": Small, Medium or Large, saved the moment you pick one (the day is re-cut to its
-/// size). Asked fresh each day: how today feels isn't how yesterday did. Picking the chosen one again clears it.
-struct LevelPicker: View {
-    @EnvironmentObject var e: Engine
-    let day: PlanDay
-    /// One row of chips (Today); the morning screen shows the question above them.
-    var compact = false
-
-    var body: some View {
-        let chosen = e.level(day)
-        VStack(alignment: .leading, spacing: 8) {
-            if !compact { Text("How's your energy \(day.phrase)? Optional").font(.system(size: 14, weight: .semibold)) }
-            HStack(spacing: compact ? 6 : 8) {
-                ForEach(Commitment.allCases, id: \.self) { c in
-                    Button { e.setLevel(chosen == c ? nil : c, day: day) } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(c.title).font(.system(size: compact ? 12 : 13, weight: .semibold))
-                            if !compact { Text(c.blurb).font(.system(size: 11)).foregroundStyle(.secondary) }
-                        }
-                        .frame(maxWidth: compact ? nil : .infinity, alignment: .leading)
-                        .padding(.horizontal, compact ? 10 : 10).padding(.vertical, compact ? 4 : 8)
-                        .background(RoundedRectangle(cornerRadius: compact ? 7 : 10, style: .continuous).fill(chosen == c ? Theme.accent.opacity(0.18) : Color.primary.opacity(0.05)))
-                        .overlay(RoundedRectangle(cornerRadius: compact ? 7 : 10, style: .continuous).stroke(chosen == c ? Theme.accent.opacity(0.7) : .clear))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain).disabled(e.planning)
-                    .help(chosen == c ? "Click again to clear it" : c.blurb)
-                }
-            }
-        }
     }
 }
