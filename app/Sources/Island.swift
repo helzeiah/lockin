@@ -8,6 +8,14 @@ struct TopGeo {
     var notch: Bool
     var notchWidth: CGFloat
     var barHeight: CGFloat
+    /// A Dynamic Island Mac: the cutout is a small pill floating in the menu bar, not a notch hanging from the
+    /// top edge, so the island draws as a floating pill around it.
+    var island = false
+
+    /// Config `island_shape`: "auto" (detect), "island" or "notch". Set from the config on each layout.
+    nonisolated(unsafe) static var shape = "auto"
+    /// Classic notches are about 185pt wide (old MacBook Pros); the Dynamic Island cutout is about 70pt.
+    static let islandMaxWidth: CGFloat = 120
 
     // the screen the island lives on: where the mouse is (that's the menu bar you're looking at)
     static func activeScreen() -> NSScreen {
@@ -17,7 +25,9 @@ struct TopGeo {
     static func current() -> TopGeo { of(activeScreen()) }
     static func of(_ s: NSScreen) -> TopGeo {
         if s.safeAreaInsets.top > 0, let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
-            return TopGeo(screen: s, notch: true, notchWidth: s.frame.width - l.width - r.width, barHeight: s.safeAreaInsets.top)
+            let w = s.frame.width - l.width - r.width
+            let island = shape == "island" || (shape != "notch" && w < islandMaxWidth)
+            return TopGeo(screen: s, notch: true, notchWidth: w, barHeight: s.safeAreaInsets.top, island: island)
         }
         return TopGeo(screen: s, notch: false, notchWidth: 0, barHeight: max(24, s.frame.maxY - s.visibleFrame.maxY))
     }
@@ -79,6 +89,7 @@ final class IslandController {
     }
 
     func position() {
+        TopGeo.shape = Engine.shared.cfg.island_shape ?? "auto"
         let g = TopGeo.current()
         IslandGeo.shared.geo = g
         panel.setFrame(NSRect(x: g.screen.frame.midX - size.width / 2, y: g.screen.frame.maxY - size.height,
@@ -133,6 +144,21 @@ struct NotchShape: Shape {
     }
 }
 
+/// A Dynamic Island Mac: a pill floating just below the top edge, all corners rounded, like the island it wraps.
+/// On the OLED screen its black meets the cutout's black, so the cutout reads as part of it.
+struct FloatingIslandShape: Shape {
+    var radius: CGFloat
+    var top: CGFloat = IslandView.islandTop
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+    func path(in r: CGRect) -> Path {
+        let body = CGRect(x: r.minX, y: r.minY + top, width: r.width, height: max(0, r.height - top))
+        return Path(roundedRect: body, cornerRadius: min(radius, body.height / 2, body.width / 2), style: .continuous)
+    }
+}
+
 struct IslandView: View {
     @EnvironmentObject var e: Engine
     @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
@@ -143,7 +169,14 @@ struct IslandView: View {
 
     static let wingMax: CGFloat = 66
     static let ear: CGFloat = 7
+    /// Gap between the screen's top edge and a floating island (Dynamic Island Macs).
+    static let islandTop: CGFloat = 3
     private var geo: TopGeo { g.geo }
+    /// Notched and plain Macs hang the island from the top edge; Dynamic Island Macs float it as a pill.
+    private func shape(_ radius: CGFloat) -> AnyShape {
+        geo.island ? AnyShape(FloatingIslandShape(radius: radius)) : AnyShape(NotchShape(radius: radius, ear: IslandView.ear))
+    }
+    private var ear: CGFloat { geo.island ? 0 : IslandView.ear }
     private var ringColor: Color { e.isBreak ? tintColor("orange") : e.drifting ? tintColor("red") : tintColor("green") }
     private let spring = Animation.spring(response: 0.38, dampingFraction: 0.82)
 
@@ -171,25 +204,25 @@ struct IslandView: View {
     /// `band` reserves the menu-bar height at the top (the notch sits there).
     private func shell<V: View>(_ v: V, radius: CGFloat, band: Bool = false) -> some View {
         v.padding(.top, band ? max(0, geo.barHeight - 4) : 0)
-        .padding(.horizontal, IslandView.ear)
+        .padding(.horizontal, ear)
         .background(ZStack {
-            NotchShape(radius: radius, ear: IslandView.ear).fill(Color.black)
+            shape(radius).fill(Color.black)
             if band {   // opened up: stays black where it meets the notch, then fades into your skin
                 SkinWash(strength: 2)
                     .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .clear, location: 0.28), .init(color: .white, location: 1)],
                                          startPoint: .top, endPoint: .bottom))
-                    .clipShape(NotchShape(radius: radius, ear: IslandView.ear))
+                    .clipShape(shape(radius))
             }
         })
-        .overlay(NotchShape(radius: radius, ear: IslandView.ear).stroke(Color.white.opacity(0.08), lineWidth: 1).mask(
+        .overlay(shape(radius).stroke(Color.white.opacity(0.08), lineWidth: 1).mask(
             LinearGradient(colors: [.clear, .clear, .white], startPoint: .top, endPoint: .bottom)))
-        .clipShape(NotchShape(radius: radius, ear: IslandView.ear))
+        .clipShape(shape(radius))
         // The shadow comes from the shape alone, drawn behind the content. A .shadow on the whole composited view
         // (text, icons, the skin wash, the XP bar) gets rasterized during the drop-down's scale animation, and macOS
         // can paint that as a dark rectangle around the notch.
-        .background(NotchShape(radius: radius, ear: IslandView.ear).fill(Color.black)
+        .background(shape(radius).fill(Color.black)
             .shadow(color: .black.opacity(0.35), radius: 14, y: 6))
-        .contentShape(NotchShape(radius: radius, ear: IslandView.ear))
+        .contentShape(shape(radius))
         .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.9, anchor: .top)),
                                 removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))))
     }
@@ -257,6 +290,8 @@ struct IslandView: View {
     }
 
     private var open: Bool { hover || e.flash != nil }
+    /// Closed on a Dynamic Island Mac it's a full capsule around the cutout; opened, a rounded card.
+    private var compactRadius: CGFloat { geo.island ? (open ? 22 : geo.barHeight) : (open ? 18 : 11) }
 
     // Notched Mac: ring on the left wing, time on the right wing, the notch untouched in between.
     // Hover (or a check-in) drops a row out under all three.
@@ -272,7 +307,7 @@ struct IslandView: View {
                 .frame(height: geo.barHeight)
                 dropRow
             }
-            .frame(width: 2 * wing + geo.notchWidth), radius: open ? 18 : 11)
+            .frame(width: 2 * wing + geo.notchWidth), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
         } else {
@@ -307,7 +342,7 @@ struct IslandView: View {
                 .frame(height: geo.barHeight)
                 dropRow
             }
-            .frame(width: wing + geo.notchWidth), radius: open ? 18 : 11)
+            .frame(width: wing + geo.notchWidth), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
             Color.clear.frame(width: wing, height: geo.barHeight).allowsHitTesting(false)
