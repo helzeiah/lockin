@@ -14,6 +14,14 @@ struct TopGeo {
 
     /// Config `island_shape`: "auto" (detect), "island" or "notch". Set from the config on each layout.
     nonisolated(unsafe) static var shape = "auto"
+    /// The middle of the island lockin leaves free. On a Dynamic Island Mac, macOS draws its own island (music,
+    /// timers, Live Activities) on top of every window and widens it to about 150pt, so lockin wraps the widest
+    /// one instead of the bare 70pt cutout: ring on the left, time on the right, macOS's island between them.
+    var gap: CGFloat { island ? max(notchWidth, TopGeo.systemIslandWidth) : notchWidth }
+    /// The system island with an activity in it measured 148pt (Spotify, macOS 27.2), plus margin.
+    static let systemIslandWidth: CGFloat = 164
+    /// The system island reaches about 1pt below the menu bar, so lockin's island pill runs this much lower.
+    static let systemIslandBelowBar: CGFloat = 5
     /// Classic notches are about 185pt wide (old MacBook Pros); the Dynamic Island cutout is about 70pt.
     static let islandMaxWidth: CGFloat = 120
 
@@ -101,7 +109,7 @@ final class IslandController {
     func avoidStatusItem() {
         let g = IslandGeo.shared.geo
         guard g.notch, let icon = statusItemFrame() else { IslandGeo.shared.timeOnLeft = false; return }
-        let rightWing = NSRect(x: g.screen.frame.midX + g.notchWidth / 2, y: g.screen.frame.maxY - g.barHeight,
+        let rightWing = NSRect(x: g.screen.frame.midX + g.gap / 2, y: g.screen.frame.maxY - g.barHeight,
                                width: IslandView.wingMax + 16, height: g.barHeight)
         let left = icon.intersects(rightWing)
         if IslandGeo.shared.timeOnLeft != left { IslandGeo.shared.timeOnLeft = left }
@@ -203,7 +211,7 @@ struct IslandView: View {
     /// Black, with a hairline on the lower edge so it reads as an object on dark wallpapers too.
     /// `band` reserves the menu-bar height at the top (the notch sits there).
     private func shell<V: View>(_ v: V, radius: CGFloat, band: Bool = false) -> some View {
-        v.padding(.top, band ? max(0, geo.barHeight - 4) : 0)
+        v.padding(.top, band ? max(0, geo.barHeight - 4) + (geo.island ? TopGeo.systemIslandBelowBar : 0) : 0)
         .padding(.horizontal, ear)
         .background(ZStack {
             shape(radius).fill(Color.black)
@@ -290,8 +298,10 @@ struct IslandView: View {
     }
 
     private var open: Bool { hover || e.flash != nil }
+    /// The compact row: the menu bar's height, a little more on a Dynamic Island Mac so the pill wraps macOS's island.
+    private var rowHeight: CGFloat { geo.barHeight + (geo.island ? TopGeo.systemIslandBelowBar : 0) }
     /// Closed on a Dynamic Island Mac it's a full capsule around the cutout; opened, a rounded card.
-    private var compactRadius: CGFloat { geo.island ? (open ? 22 : geo.barHeight) : (open ? 18 : 11) }
+    private var compactRadius: CGFloat { geo.island ? (open ? 22 : rowHeight) : (open ? 18 : 11) }
 
     // Notched Mac: ring on the left wing, time on the right wing, the notch untouched in between.
     // Hover (or a check-in) drops a row out under all three.
@@ -301,13 +311,13 @@ struct IslandView: View {
             shell(VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack { ring; Spacer(minLength: 0) }.padding(.leading, 12).frame(width: wing)
-                    Color.clear.frame(width: geo.notchWidth)
+                    Color.clear.frame(width: geo.gap)
                     HStack { Spacer(minLength: 0); timeText }.padding(.trailing, 12).frame(width: wing)
                 }
-                .frame(height: geo.barHeight)
+                .frame(height: rowHeight)
                 dropRow
             }
-            .frame(width: 2 * wing + geo.notchWidth), radius: compactRadius)
+            .frame(width: 2 * wing + geo.gap), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
         } else {
@@ -337,12 +347,12 @@ struct IslandView: View {
             shell(VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack(spacing: 8) { ring; timeText; Spacer(minLength: 0) }.padding(.leading, 13).frame(width: wing)
-                    Color.clear.frame(width: geo.notchWidth)
+                    Color.clear.frame(width: geo.gap)
                 }
-                .frame(height: geo.barHeight)
+                .frame(height: rowHeight)
                 dropRow
             }
-            .frame(width: wing + geo.notchWidth), radius: compactRadius)
+            .frame(width: wing + geo.gap), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
             Color.clear.frame(width: wing, height: geo.barHeight).allowsHitTesting(false)
@@ -433,7 +443,7 @@ struct IslandView: View {
             }
         }
         .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 16)
-        .frame(width: max(420, geo.notchWidth + 160))
+        .frame(width: max(420, geo.gap + 160))
     }
 }
 
