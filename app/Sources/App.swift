@@ -45,8 +45,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     if let p = e.presetFor(q["block"] ?? "") { e.startBlock(p, minutes: minutes, task: task) }
                     else if let task { e.startSession(task: task, minutes: minutes ?? 45) }
                     else { e.startQuick(minutes: minutes ?? 25) }
-                case "next": if let t = e.nextTodo { e.startTodo(t) }
-                case "stop": e.requestStop()   // same as the Stop button: asks finished, break or stop for now (a break just ends)
+                // Not while locked in: a double-click would restart the session it just started (and skip Locked mode's hold).
+                case "next": if e.block?.kind != "focus", let t = e.nextTodo { e.card = nil; e.startTodo(t) }
+                // The Live Activity, between sessions: only the break the last session's card offered.
+                case "break": if e.block == nil && e.breakEarned { e.card = nil; e.startBreak() }
+                case "add": if e.block != nil { e.moreTime(min(max(minutes ?? 5, 1), 30)) }   // the Live Activity's +5
+                // Same as the Stop button: asks finished, break or stop for now (a break just ends). In Locked mode the
+                // Live Activity's Stop opens the session card, where stopping is a hold like everywhere else.
+                case "stop": if e.locked && !e.isBreak { e.card = nil; e.sessionCard() } else { e.requestStop() }
+                // The Live Activity was clicked: in a session, the same card as tapping the notch; between sessions, Today
+                // (its own card, if one is open, stays).
+                case "island": if e.block != nil { e.card = nil; e.sessionCard() } else if e.card == nil { e.showPlan() }
                 case "plan": Planner.shared.open(tab: .plan, day: .today)
                 case "tomorrow": Planner.shared.open(tab: .plan, day: .tomorrow)
                 case "todo": Planner.shared.open(tab: .tasks)
@@ -76,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         MainActor.assumeIsolated {
             let e = Engine.shared
             let systemQuit = NSAppleEventManager.shared().currentAppleEvent?.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason)) != nil
-            guard e.block?.kind == "focus", !e.quitConfirmed, !systemQuit else { return .terminateNow }
+            guard e.block?.kind == "focus", !e.quitConfirmed, !systemQuit else { return LiveIsland.endBeforeQuit() }
             e.askToQuit()
             return .terminateCancel
         }
@@ -86,7 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // recap. Next launch it picks back up, or, if its time ran out meanwhile, it's logged as done at the time it ended
     // (Engine.restoreSession).
     func applicationWillTerminate(_ n: Notification) {
-        MainActor.assumeIsolated { Engine.shared.noteQuit() }
+        MainActor.assumeIsolated { Engine.shared.noteQuit(); LiveIsland.stop() }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {

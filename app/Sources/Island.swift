@@ -8,6 +8,22 @@ struct TopGeo {
     var notch: Bool
     var notchWidth: CGFloat
     var barHeight: CGFloat
+    /// A Dynamic Island Mac: the cutout is a small pill floating in the menu bar, not a notch hanging from the
+    /// top edge, so the island draws as a floating pill around it.
+    var island = false
+
+    /// Config `island_shape`: "auto" (detect), "island" or "notch". Set from the config on each layout.
+    nonisolated(unsafe) static var shape = "auto"
+    /// The middle of the island lockin leaves free. On a Dynamic Island Mac, macOS draws its own island (music,
+    /// timers, Live Activities) on top of every window and widens it to about 150pt, so lockin wraps the widest
+    /// one instead of the bare 70pt cutout: ring on the left, time on the right, macOS's island between them.
+    var gap: CGFloat { island ? max(notchWidth, TopGeo.systemIslandWidth) : notchWidth }
+    /// The system island with an activity in it measured 148pt (Spotify, macOS 27.2), plus margin.
+    static let systemIslandWidth: CGFloat = 164
+    /// The system island reaches about 1pt below the menu bar, so lockin's island pill runs this much lower.
+    static let systemIslandBelowBar: CGFloat = 5
+    /// Classic notches are about 185pt wide (old MacBook Pros); the Dynamic Island cutout is about 70pt.
+    static let islandMaxWidth: CGFloat = 120
 
     // the screen the island lives on: where the mouse is (that's the menu bar you're looking at)
     static func activeScreen() -> NSScreen {
@@ -15,9 +31,13 @@ struct TopGeo {
         return NSScreen.screens.first { NSMouseInRect(m, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
     }
     static func current() -> TopGeo { of(activeScreen()) }
+    /// A screen with a Dynamic Island is attached (the built-in one, lid open).
+    static var hasIsland: Bool { NSScreen.screens.contains { of($0).island } }
     static func of(_ s: NSScreen) -> TopGeo {
         if s.safeAreaInsets.top > 0, let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
-            return TopGeo(screen: s, notch: true, notchWidth: s.frame.width - l.width - r.width, barHeight: s.safeAreaInsets.top)
+            let w = s.frame.width - l.width - r.width
+            let island = shape == "island" || (shape != "notch" && w < islandMaxWidth)
+            return TopGeo(screen: s, notch: true, notchWidth: w, barHeight: s.safeAreaInsets.top, island: island)
         }
         return TopGeo(screen: s, notch: false, notchWidth: 0, barHeight: max(24, s.frame.maxY - s.visibleFrame.maxY))
     }
@@ -34,6 +54,11 @@ final class IslandGeo: ObservableObject {
     @Published var geo = TopGeo.current()
     /// The menu-bar icon sits right of the notch where the time would go (a crowded bar), so draw the time on the left.
     @Published var timeOnLeft = false
+    /// The session is showing as a real Live Activity in macOS's own Dynamic Island. lockin then draws no pill on
+    /// that screen (cards still open); on other screens, or when the activity isn't up yet, the pill is the fallback.
+    @Published var systemLive = false
+    /// lockin draws its own pill on the screen it's on.
+    var pillShown: Bool { !(systemLive && geo.island) }
 }
 
 @MainActor
@@ -63,9 +88,12 @@ final class IslandController {
         }
         position()
         let e = Engine.shared
-        Publishers.CombineLatest3(e.$block.map { $0 != nil }, e.$card.map { $0 != nil }, e.$statsShown)
-            .map { $0 || $1 || $2 }
-            .removeDuplicates()
+        let pill = IslandGeo.shared.$systemLive.combineLatest(IslandGeo.shared.$geo, e.$flash.map { $0 != nil })
+            .map { live, geo, flash in !(live && geo.island) || flash }
+        Publishers.CombineLatest4(e.$block.map { $0 != nil }, e.$card.map { $0 != nil }, e.$statsShown, pill)
+            .map { $0 && $3 || $1 || $2 }
+            // Repeated "hide" goes through: a hide that came while a flash was still up is checked again when it ends.
+            .removeDuplicates { $0 && $1 }
             .sink { [weak self] v in self?.setVisible(v) }
             .store(in: &subs)
         // the stats drop-down closes when you click anywhere else
@@ -79,6 +107,7 @@ final class IslandController {
     }
 
     func position() {
+        TopGeo.shape = Engine.shared.cfg.island_shape ?? "auto"
         let g = TopGeo.current()
         IslandGeo.shared.geo = g
         panel.setFrame(NSRect(x: g.screen.frame.midX - size.width / 2, y: g.screen.frame.maxY - size.height,
@@ -90,7 +119,7 @@ final class IslandController {
     func avoidStatusItem() {
         let g = IslandGeo.shared.geo
         guard g.notch, let icon = statusItemFrame() else { IslandGeo.shared.timeOnLeft = false; return }
-        let rightWing = NSRect(x: g.screen.frame.midX + g.notchWidth / 2, y: g.screen.frame.maxY - g.barHeight,
+        let rightWing = NSRect(x: g.screen.frame.midX + g.gap / 2, y: g.screen.frame.maxY - g.barHeight,
                                width: IslandView.wingMax + 16, height: g.barHeight)
         let left = icon.intersects(rightWing)
         if IslandGeo.shared.timeOnLeft != left { IslandGeo.shared.timeOnLeft = left }
@@ -101,7 +130,9 @@ final class IslandController {
         else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 let e = Engine.shared
-                if e.block == nil && e.card == nil && !e.statsShown { self.panel.orderOut(nil) }
+                let g = IslandGeo.shared
+                let pill = e.block != nil && (g.pillShown || e.flash != nil)
+                if !pill && e.card == nil && !e.statsShown { self.panel.orderOut(nil) }
             }
         }
     }
@@ -133,6 +164,21 @@ struct NotchShape: Shape {
     }
 }
 
+/// A Dynamic Island Mac: a pill floating just below the top edge, all corners rounded, like the island it wraps.
+/// On the OLED screen its black meets the cutout's black, so the cutout reads as part of it.
+struct FloatingIslandShape: Shape {
+    var radius: CGFloat
+    var top: CGFloat = IslandView.islandTop
+    var animatableData: CGFloat {
+        get { radius }
+        set { radius = newValue }
+    }
+    func path(in r: CGRect) -> Path {
+        let body = CGRect(x: r.minX, y: r.minY + top, width: r.width, height: max(0, r.height - top))
+        return Path(roundedRect: body, cornerRadius: min(radius, body.height / 2, body.width / 2), style: .continuous)
+    }
+}
+
 struct IslandView: View {
     @EnvironmentObject var e: Engine
     @ObservedObject private var clock = Clock.shared   // redraws each second for the running time
@@ -143,7 +189,14 @@ struct IslandView: View {
 
     static let wingMax: CGFloat = 66
     static let ear: CGFloat = 7
+    /// Gap between the screen's top edge and a floating island (Dynamic Island Macs).
+    static let islandTop: CGFloat = 3
     private var geo: TopGeo { g.geo }
+    /// Notched and plain Macs hang the island from the top edge; Dynamic Island Macs float it as a pill.
+    private func shape(_ radius: CGFloat) -> AnyShape {
+        geo.island ? AnyShape(FloatingIslandShape(radius: radius)) : AnyShape(NotchShape(radius: radius, ear: IslandView.ear))
+    }
+    private var ear: CGFloat { geo.island ? 0 : IslandView.ear }
     private var ringColor: Color { e.isBreak ? tintColor("orange") : e.drifting ? tintColor("red") : tintColor("green") }
     private let spring = Animation.spring(response: 0.38, dampingFraction: 0.82)
 
@@ -151,6 +204,9 @@ struct IslandView: View {
         VStack(spacing: 0) {
             if e.statsShown { shell(StatsDropdown().padding(.horizontal, 20).padding(.bottom, 18).frame(width: 420), radius: 26, band: true) }
             else if let c = e.card { shell(expanded(c), radius: 26, band: true) }
+            else if e.block != nil && !g.pillShown {
+                if e.flash != nil { shell(dropRow.frame(width: geo.gap + 2 * 52), radius: compactRadius, band: true) }
+            }
             else if e.block != nil {
                 if geo.notch && g.timeOnLeft { compactLeft } else { compact }
             }
@@ -170,26 +226,26 @@ struct IslandView: View {
     /// Black, with a hairline on the lower edge so it reads as an object on dark wallpapers too.
     /// `band` reserves the menu-bar height at the top (the notch sits there).
     private func shell<V: View>(_ v: V, radius: CGFloat, band: Bool = false) -> some View {
-        v.padding(.top, band ? max(0, geo.barHeight - 4) : 0)
-        .padding(.horizontal, IslandView.ear)
+        v.padding(.top, band ? max(0, geo.barHeight - 4) + (geo.island ? TopGeo.systemIslandBelowBar : 0) : 0)
+        .padding(.horizontal, ear)
         .background(ZStack {
-            NotchShape(radius: radius, ear: IslandView.ear).fill(Color.black)
+            shape(radius).fill(Color.black)
             if band {   // opened up: stays black where it meets the notch, then fades into your skin
                 SkinWash(strength: 2)
                     .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .clear, location: 0.28), .init(color: .white, location: 1)],
                                          startPoint: .top, endPoint: .bottom))
-                    .clipShape(NotchShape(radius: radius, ear: IslandView.ear))
+                    .clipShape(shape(radius))
             }
         })
-        .overlay(NotchShape(radius: radius, ear: IslandView.ear).stroke(Color.white.opacity(0.08), lineWidth: 1).mask(
+        .overlay(shape(radius).stroke(Color.white.opacity(0.08), lineWidth: 1).mask(
             LinearGradient(colors: [.clear, .clear, .white], startPoint: .top, endPoint: .bottom)))
-        .clipShape(NotchShape(radius: radius, ear: IslandView.ear))
+        .clipShape(shape(radius))
         // The shadow comes from the shape alone, drawn behind the content. A .shadow on the whole composited view
         // (text, icons, the skin wash, the XP bar) gets rasterized during the drop-down's scale animation, and macOS
         // can paint that as a dark rectangle around the notch.
-        .background(NotchShape(radius: radius, ear: IslandView.ear).fill(Color.black)
+        .background(shape(radius).fill(Color.black)
             .shadow(color: .black.opacity(0.35), radius: 14, y: 6))
-        .contentShape(NotchShape(radius: radius, ear: IslandView.ear))
+        .contentShape(shape(radius))
         .transition(.asymmetric(insertion: .opacity.combined(with: .scale(scale: 0.9, anchor: .top)),
                                 removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))))
     }
@@ -257,6 +313,10 @@ struct IslandView: View {
     }
 
     private var open: Bool { hover || e.flash != nil }
+    /// The compact row: the menu bar's height, a little more on a Dynamic Island Mac so the pill wraps macOS's island.
+    private var rowHeight: CGFloat { geo.barHeight + (geo.island ? TopGeo.systemIslandBelowBar : 0) }
+    /// Closed on a Dynamic Island Mac it's a full capsule around the cutout; opened, a rounded card.
+    private var compactRadius: CGFloat { geo.island ? (open ? 22 : rowHeight) : (open ? 18 : 11) }
 
     // Notched Mac: ring on the left wing, time on the right wing, the notch untouched in between.
     // Hover (or a check-in) drops a row out under all three.
@@ -266,13 +326,13 @@ struct IslandView: View {
             shell(VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack { ring; Spacer(minLength: 0) }.padding(.leading, 12).frame(width: wing)
-                    Color.clear.frame(width: geo.notchWidth)
+                    Color.clear.frame(width: geo.gap)
                     HStack { Spacer(minLength: 0); timeText }.padding(.trailing, 12).frame(width: wing)
                 }
-                .frame(height: geo.barHeight)
+                .frame(height: rowHeight)
                 dropRow
             }
-            .frame(width: 2 * wing + geo.notchWidth), radius: open ? 18 : 11)
+            .frame(width: 2 * wing + geo.gap), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
         } else {
@@ -302,12 +362,12 @@ struct IslandView: View {
             shell(VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     HStack(spacing: 8) { ring; timeText; Spacer(minLength: 0) }.padding(.leading, 13).frame(width: wing)
-                    Color.clear.frame(width: geo.notchWidth)
+                    Color.clear.frame(width: geo.gap)
                 }
-                .frame(height: geo.barHeight)
+                .frame(height: rowHeight)
                 dropRow
             }
-            .frame(width: wing + geo.notchWidth), radius: open ? 18 : 11)
+            .frame(width: wing + geo.gap), radius: compactRadius)
             .onHover { hover = $0 }
             .onTapGesture { e.tapIsland() }
             Color.clear.frame(width: wing, height: geo.barHeight).allowsHitTesting(false)
@@ -392,13 +452,14 @@ struct IslandView: View {
                 HStack(spacing: 8) {
                     Spacer()
                     ForEach(c.buttons, id: \.self) { b in
-                        Button(b.label) { e.perform(b.action) }.buttonStyle(PillButtonStyle(primary: b.primary))
+                        if b.hold { HoldPillButton(label: b.label) { e.perform(b.action) } }
+                        else { Button(b.label) { e.perform(b.action) }.buttonStyle(PillButtonStyle(primary: b.primary)) }
                     }
                 }
             }
         }
         .padding(.horizontal, 18).padding(.top, 4).padding(.bottom, 16)
-        .frame(width: max(420, geo.notchWidth + 160))
+        .frame(width: max(420, geo.gap + 160))
     }
 }
 
@@ -545,6 +606,34 @@ struct HoldStopButton: View {
             .frame(width: 22, height: 22).background(Circle().fill(.white.opacity(0.1)))
             .overlay(Circle().trim(from: 0, to: progress).stroke(Theme.danger, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)))
             .contentShape(Circle())
+            .onLongPressGesture(minimumDuration: seconds, maximumDistance: 30, pressing: { down in
+                if down { withAnimation(.linear(duration: seconds)) { progress = 1 } }
+                else { withAnimation(.easeOut(duration: 0.2)) { progress = 0 } }
+            }, perform: {
+                progress = 0
+                action()
+            })
+            .help("Hold for \(Int(seconds)) seconds to end early")
+    }
+}
+
+/// A notch pill button that only acts after a 2-second press; the capsule fills red while you hold.
+struct HoldPillButton: View {
+    var label: String
+    var seconds = 2.0
+    var action: () -> Void
+    @State private var progress = 0.0
+
+    var body: some View {
+        Text(label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 13).padding(.vertical, 6.5)
+            .background(GeometryReader { gr in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.13))
+                    Capsule().fill(Theme.danger.opacity(0.75)).frame(width: gr.size.width * progress)
+                }
+            }.clipShape(Capsule()))
+            .contentShape(Capsule())
             .onLongPressGesture(minimumDuration: seconds, maximumDistance: 30, pressing: { down in
                 if down { withAnimation(.linear(duration: seconds)) { progress = 1 } }
                 else { withAnimation(.easeOut(duration: 0.2)) { progress = 0 } }

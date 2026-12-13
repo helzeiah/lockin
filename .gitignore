@@ -11,3 +11,4 @@ app/Helper/calevents
 __pycache__/
 .DS_Store
 
+app/LiveActivity/.widget.entitlements

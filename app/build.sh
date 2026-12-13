@@ -46,7 +46,17 @@ echo "compiling lockin (${ARCHS[*]})..."
 # Apple Intelligence (FoundationModels, macOS 26+) is linked weakly, so the app still opens on older macOS.
 WEAK=()
 [[ -d "$(xcrun --show-sdk-path)/System/Library/Frameworks/FoundationModels.framework" ]] && WEAK=(-Xlinker -weak_framework -Xlinker FoundationModels)
-compile "$APP/Contents/MacOS/lockin" -parse-as-library app/Sources/*.swift ${WEAK[@]+"${WEAK[@]}"}
+# Live Activity (session in the Dynamic Island / menu bar): needs the macOS 27.3 SDK and Apple silicon.
+# Local builds only: the GitHub release has no Developer ID, so it keeps lockin's own notch island.
+# LIVE_ACTIVITY=0 leaves it out.
+LIVE=0
+SDKV="$(xcrun --show-sdk-version 2>/dev/null || echo 0)"
+if [[ $RELEASE == 0 && "${LIVE_ACTIVITY:-1}" != 0 && "$(uname -m)" == arm64 ]] \
+   && [[ "$(printf '%s\n27.3\n' "$SDKV" | sort -V | head -1)" == 27.3 ]]; then LIVE=1; fi
+LIVE_ARGS=()
+[[ $LIVE == 1 ]] && LIVE_ARGS=(-module-name lockin -D LOCKIN_LIVE_ACTIVITY app/LiveActivity/Shared/*.swift
+                               -Xlinker -weak_framework -Xlinker ActivityKit)
+compile "$APP/Contents/MacOS/lockin" -parse-as-library app/Sources/*.swift ${WEAK[@]+"${WEAK[@]}"} ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
 compile "$APP/Contents/Resources/calevents" app/Helper/calevents.swift
 cp app/Helper/coach.py app/Helper/ai.py config.example.json "$APP/Contents/Resources/"
 [[ -f app/AppIcon.icns ]] && cp app/AppIcon.icns "$APP/Contents/Resources/"
@@ -74,8 +84,45 @@ $DATA_KEY
 <key>NSAppleEventsUsageDescription</key><string>lockin checks which tab is open in your browser and terminal so it can tell when you drift.</string>
 <key>NSCalendarsFullAccessUsageDescription</key><string>lockin shows your events on your plan and offers to lock in when one starts. It never changes your calendar.</string>
 <key>NSCalendarsUsageDescription</key><string>lockin shows your events on your plan and offers to lock in when one starts. It never changes your calendar.</string>
+<key>LockinURLScheme</key><string>$SCHEME</string>
+$([[ $LIVE == 1 ]] && echo '<key>NSSupportsLiveActivities</key><true/>')
 </dict></plist>
 PL
+
+# The Live Activity's widget extension. Linked like Xcode links app extensions (-e _NSExtensionMain), sandboxed,
+# and built with the app's module name so both sides agree on LockinAttributes.
+if [[ $LIVE == 1 ]]; then
+  echo "compiling the Live Activity widget..."
+  APPEX="$APP/Contents/PlugIns/lockinActivity.appex"
+  mkdir -p "$APPEX/Contents/MacOS"
+  swiftc -O -swift-version 5 -module-name lockin -target arm64-apple-macos27.3 -parse-as-library -application-extension \
+    app/LiveActivity/Shared/*.swift app/LiveActivity/Widget/*.swift -Xlinker -e -Xlinker _NSExtensionMain \
+    -o "$APPEX/Contents/MacOS/lockinActivity"
+  cat > "$APPEX/Contents/Info.plist" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleIdentifier</key><string>$BUNDLE_ID.activity</string>
+<key>CFBundleExecutable</key><string>lockinActivity</string>
+<key>CFBundleName</key><string>lockinActivity</string>
+<key>CFBundleDisplayName</key><string>$NAME</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleSupportedPlatforms</key><array><string>MacOSX</string></array>
+<key>CFBundlePackageType</key><string>XPC!</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>CFBundleVersion</key><string>$VERSION</string>
+<key>LSMinimumSystemVersion</key><string>27.3</string>
+<key>LockinURLScheme</key><string>$SCHEME</string>
+<key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict>
+</dict></plist>
+PL
+  cat > "$ROOT/app/LiveActivity/.widget.entitlements" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.app-sandbox</key><true/></dict></plist>
+PL
+fi
 
 # Sign. A stable identity keeps macOS's Calendar/Automation permissions across rebuilds; ad-hoc signatures change
 # every build, so macOS asks again each time. The README shows how to make a free local signing certificate.
@@ -85,6 +132,7 @@ if ! security find-certificate -c "$SIGN_ID" >/dev/null 2>&1 && security find-ce
 fi
 if [[ $RELEASE == 0 ]] && security find-certificate -c "$SIGN_ID" >/dev/null 2>&1; then SIGN="$SIGN_ID"; else SIGN="-"; fi
 codesign --force -s "$SIGN" -i "$BUNDLE_ID.calevents" "$APP/Contents/Resources/calevents"
+[[ $LIVE == 1 ]] && codesign --force -s "$SIGN" --entitlements "$ROOT/app/LiveActivity/.widget.entitlements" "$APPEX"
 codesign --force -s "$SIGN" "$APP"
 
 if [[ $RELEASE == 1 ]]; then

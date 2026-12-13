@@ -38,7 +38,11 @@ struct Blocked: Equatable {
 }
 
 struct CardLine: Hashable { var text: String; var trailing: String = ""; var deadline = false; var bullet = true; var time = ""; var calendar = false }
-struct CardButton: Hashable { var label: String; var action: CardAction; var primary = false }
+struct CardButton: Hashable {
+    var label: String; var action: CardAction; var primary = false
+    /// Press and hold to confirm (Locked mode's way to end early), never one click.
+    var hold = false
+}
 struct Card: Identifiable, Equatable {
     let id = UUID()
     var icon: String           // SF Symbol name
@@ -75,7 +79,10 @@ final class Engine: ObservableObject {
     static let shared = Engine()
 
     @Published var cfg: Config
-    @Published var block: ActiveBlock?
+    @Published var block: ActiveBlock? { didSet { if block != nil { breakEarned = false } } }
+    /// The session that just ended offered a break (its card's "Break N min"): the Live Activity's Break button and
+    /// lockin://break only work then, so a stop 30 seconds in can't buy an uncovered break.
+    private(set) var breakEarned = false
     /// Set every second by tick() but not published, or every view on Engine would redraw every second: running times
     /// observe Clock. Engine publishes once a minute instead (see tick), for what's shown to the minute.
     var now = Date()
@@ -249,6 +256,7 @@ final class Engine: ObservableObject {
 
     func start() {
         archiveStaleParked(); updateUpNext()
+        LiveIsland.start(self)   // the session as a real Live Activity on macOS 27.3+ (no-op in other builds)
         timers = [
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in Task { @MainActor in self.tick() } },
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in Task { @MainActor in self.check() } },
@@ -724,6 +732,7 @@ final class Engine: ObservableObject {
         // Everything this stop earned goes on one card (a level, badges, a streak milestone), so none hides another:
         // the biggest leads, the rest are lines under it.
         let badges = rAfter.badges.filter { nb in nb.earned != nil && rBefore.badges.contains { $0.id == nb.id && $0.earned == nil } }
+        breakEarned = completed || rAfter.level > rBefore.level || !badges.isEmpty   // the cards below with breakButtons
         let streak = completed && hitGoal ? milestone(st.streak) : nil
         var lines = badges.map { CardLine(text: "Badge: \($0.name)", trailing: $0.how) }
         if let s = streak { lines.append(CardLine(text: "\(st.streak)-day streak. \(s)")) }
@@ -1068,10 +1077,17 @@ final class Engine: ObservableObject {
     }
 
     func tapIsland() {
-        guard let b = block else { return }
         if card != nil { card = nil; return }
-        // Locked: stopping and pausing take a hold (the menu bar, Today, or the notch's stop button), never one click here.
-        let stop = isBreak || !locked ? [CardButton(label: "Stop", action: isBreak ? .stop : .requestStop)] : []
+        sessionCard()
+    }
+
+    /// The session's quick card: pause or resume, +5, stop. Opened by tapping the notch island or the system
+    /// Dynamic Island's Live Activity, and by the Live Activity's Stop in Locked mode.
+    func sessionCard() {
+        guard let b = block else { return }
+        // Locked: stopping takes a hold, never one click, and there's no pause.
+        let stop = isBreak || !locked ? [CardButton(label: "Stop", action: isBreak ? .stop : .requestStop)]
+            : [CardButton(label: "Hold to stop", action: .requestStop, hold: true)]
         if b.isPaused {
             show(Card(icon: "pause.fill", tint: "white", title: b.task ?? "Paused", subtitle: "Paused · \(fmtTime(remaining)) left",
                       buttons: stop + [CardButton(label: "Resume", action: .resume, primary: true)]), close: 8)

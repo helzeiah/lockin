@@ -162,6 +162,7 @@ struct Config: Codable {
     var capacity_guard: Bool? = true     // say when a day's plan is bigger than your usual day, and offer Trim to fit
     var light_after_big: Bool? = true    // after a 2 hr+ day, the next day is planned light (capped at your usual day)
     var sweet_spot: Bool? = true         // sessions lockin sized itself over 50 min split into 30-45 min pieces
+    var island_shape: String? = "auto"   // the notch island's look: "auto" (detect), "island" (Dynamic Island pill) or "notch"
     var prime_time: Bool? = true         // hard or often-missed sessions go in the hours you keep sessions best
 
     var aiOn: Bool { !["", "none"].contains(ai?.provider ?? "none") }
