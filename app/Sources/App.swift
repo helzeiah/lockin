@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     else if let task { e.startSession(task: task, minutes: minutes ?? 45) }
                     else { e.startQuick(minutes: minutes ?? 25) }
                 case "next": if let t = e.nextTodo { e.startTodo(t) }
+                case "add": if e.block != nil { e.moreTime(min(max(minutes ?? 5, 1), 30)) }   // the Live Activity's +5
                 case "stop": e.requestStop()   // same as the Stop button: asks finished, break or stop for now (a break just ends)
                 case "plan": Planner.shared.open(tab: .plan, day: .today)
                 case "tomorrow": Planner.shared.open(tab: .plan, day: .tomorrow)
@@ -86,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // recap. Next launch it picks back up, or, if its time ran out meanwhile, it's logged as done at the time it ended
     // (Engine.restoreSession).
     func applicationWillTerminate(_ n: Notification) {
-        MainActor.assumeIsolated { Engine.shared.noteQuit() }
+        MainActor.assumeIsolated { Engine.shared.noteQuit(); LiveIsland.stop() }
     }
 
     func applicationDidFinishLaunching(_ n: Notification) {

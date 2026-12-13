@@ -249,6 +249,7 @@ final class Engine: ObservableObject {
 
     func start() {
         archiveStaleParked(); updateUpNext()
+        LiveIsland.start(self)   // the session as a real Live Activity on macOS 27.3+ (no-op in other builds)
         timers = [
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in Task { @MainActor in self.tick() } },
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in Task { @MainActor in self.check() } },
