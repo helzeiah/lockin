@@ -114,6 +114,25 @@ struct EngineTests {
         let st = Stats.load()
         check(st.keptCount(Stats.today) == 1 && st.ended(Stats.today) == 2 && st.skips[Stats.today] == 1, "stats: 1 kept, 2 ended, 1 skip")
 
+        // One subject over several sessions with breaks (PlanOps.spread): the plan box and Apple Intelligence both start there.
+        do {
+            let c = PlanClock(now: 13 * 60, end: 23 * 60 + 30)
+            let la = PlanOps.spread("Study for my linear algebra final all today, multiple sessions with breaks in between.", clock: c) ?? []
+            check(la.count == 8 && la.allSatisfy { $0.minutes == 50 } && la.first?.item == "Linear algebra final, part 1",
+                  "all today, multiple sessions: \(la.map { "\($0.item) \($0.minutes)" })")
+            let three = PlanOps.spread("linear algebra final prep, 3 sessions with breaks", clock: c) ?? []
+            check(three.map(\.item) == ["Linear algebra final prep, part 1", "Linear algebra final prep, part 2", "Linear algebra final prep, part 3"],
+                  "3 sessions: \(three.map(\.item))")
+            let chem = PlanOps.spread("chem for 4 hours with breaks", clock: c) ?? []
+            check(chem.count == 4 && chem.allSatisfy { $0.minutes == 60 }, "4 hours: \(chem.map(\.minutes))")
+            let essay = PlanOps.spread("essay, two 45 min blocks", clock: c) ?? []
+            check(essay.count == 2 && essay.allSatisfy { $0.minutes == 45 } && essay[0].item == "Essay, part 1", "two 45 min blocks")
+            let phys = PlanOps.spread("physics 3 sessions from 2pm until 6pm", clock: c) ?? []
+            check(phys.count == 3 && phys[0].time == "14:00" && phys[0].minutes == 70, "3 sessions 2 to 6: \(phys.map { "\($0.time) \($0.minutes)" })")
+            check(PlanOps.spread("leetcode 45", clock: c) == nil && PlanOps.spread("physics for 2 hours", clock: c) == nil
+                  && PlanOps.spread("move essay to 3pm", clock: c) == nil, "single sessions and edits aren't spread")
+        }
+
         // Typed edits without AI.
         try! json(["date": today(), "items": []]).write(to: Paths.todos); e.reloadTodos()   // an empty day (Clear today keeps repeats)
         e.addTodo(task: "LeetCode mediums", minutes: 45, start: "09:00")
@@ -191,6 +210,12 @@ struct EngineTests {
         check(gain?.from == 107 && gain?.to == 277 && gain?.parts == ["160 min on task", "+10 finished"], "card XP: \(String(describing: gain))")
         check(gain?.levelUp == true && e.card?.icon == "emblem:3", "crossing a level shows the level-up card")
         e.card = nil
+        // The Live Activity's Break (and lockin://break) only after a stop whose card offers one.
+        check(e.breakEarned, "a finished session earns its break")
+        e.startSession(task: "Quick try", minutes: 25, apps: ["Pages"]); e.card = nil
+        check(!e.breakEarned, "a new session clears it")
+        e.block?.started -= 30; e.stopBlock(completed: false); e.card = nil
+        check(!e.breakEarned, "stopping 30 seconds in doesn't earn a break")
         UserDefaults.standard.removeObject(forKey: "rewardLevel")
 
         // Sessions, XP and streaks (review fixes). The log, plan and list are put back afterwards.
@@ -364,7 +389,10 @@ struct EngineTests {
             e.card = nil; e.resume(); e.cfg.blocking = "cover"; e.tapIsland()
             let strictActions = e.card?.buttons.map(\.action) ?? []
             e.card = nil; e.cfg.blocking = blocking
-            check(e.locked && !lockedActions.contains(.requestStop) && !lockedActions.contains(.pause) && !pausedActions.contains(.requestStop)
+            // Locked: Stop is there only as a hold button.
+            let held = { (c: Card?) in c?.buttons.filter { $0.action == .requestStop }.allSatisfy(\.hold) ?? true }
+            e.tapIsland(); let lockedHeld = held(e.card); e.card = nil
+            check(e.locked && lockedHeld && !lockedActions.contains(.pause)
                   && strictActions.contains(.requestStop) && strictActions.contains(.pause), "notch card: \(lockedActions) / \(pausedActions) / \(strictActions)")
             e.stopBlock(completed: false, silent: true); e.card = nil
 

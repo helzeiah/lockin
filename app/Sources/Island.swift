@@ -31,6 +31,8 @@ struct TopGeo {
         return NSScreen.screens.first { NSMouseInRect(m, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
     }
     static func current() -> TopGeo { of(activeScreen()) }
+    /// A screen with a Dynamic Island is attached (the built-in one, lid open).
+    static var hasIsland: Bool { NSScreen.screens.contains { of($0).island } }
     static func of(_ s: NSScreen) -> TopGeo {
         if s.safeAreaInsets.top > 0, let l = s.auxiliaryTopLeftArea, let r = s.auxiliaryTopRightArea {
             let w = s.frame.width - l.width - r.width
@@ -52,6 +54,11 @@ final class IslandGeo: ObservableObject {
     @Published var geo = TopGeo.current()
     /// The menu-bar icon sits right of the notch where the time would go (a crowded bar), so draw the time on the left.
     @Published var timeOnLeft = false
+    /// The session is showing as a real Live Activity in macOS's own Dynamic Island. lockin then draws no pill on
+    /// that screen (cards still open); on other screens, or when the activity isn't up yet, the pill is the fallback.
+    @Published var systemLive = false
+    /// lockin draws its own pill on the screen it's on.
+    var pillShown: Bool { !(systemLive && geo.island) }
 }
 
 @MainActor
@@ -81,9 +88,12 @@ final class IslandController {
         }
         position()
         let e = Engine.shared
-        Publishers.CombineLatest3(e.$block.map { $0 != nil }, e.$card.map { $0 != nil }, e.$statsShown)
-            .map { $0 || $1 || $2 }
-            .removeDuplicates()
+        let pill = IslandGeo.shared.$systemLive.combineLatest(IslandGeo.shared.$geo, e.$flash.map { $0 != nil })
+            .map { live, geo, flash in !(live && geo.island) || flash }
+        Publishers.CombineLatest4(e.$block.map { $0 != nil }, e.$card.map { $0 != nil }, e.$statsShown, pill)
+            .map { $0 && $3 || $1 || $2 }
+            // Repeated "hide" goes through: a hide that came while a flash was still up is checked again when it ends.
+            .removeDuplicates { $0 && $1 }
             .sink { [weak self] v in self?.setVisible(v) }
             .store(in: &subs)
         // the stats drop-down closes when you click anywhere else
@@ -120,7 +130,9 @@ final class IslandController {
         else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 let e = Engine.shared
-                if e.block == nil && e.card == nil && !e.statsShown { self.panel.orderOut(nil) }
+                let g = IslandGeo.shared
+                let pill = e.block != nil && (g.pillShown || e.flash != nil)
+                if !pill && e.card == nil && !e.statsShown { self.panel.orderOut(nil) }
             }
         }
     }
@@ -192,6 +204,9 @@ struct IslandView: View {
         VStack(spacing: 0) {
             if e.statsShown { shell(StatsDropdown().padding(.horizontal, 20).padding(.bottom, 18).frame(width: 420), radius: 26, band: true) }
             else if let c = e.card { shell(expanded(c), radius: 26, band: true) }
+            else if e.block != nil && !g.pillShown {
+                if e.flash != nil { shell(dropRow.frame(width: geo.gap + 2 * 52), radius: compactRadius, band: true) }
+            }
             else if e.block != nil {
                 if geo.notch && g.timeOnLeft { compactLeft } else { compact }
             }
@@ -437,7 +452,8 @@ struct IslandView: View {
                 HStack(spacing: 8) {
                     Spacer()
                     ForEach(c.buttons, id: \.self) { b in
-                        Button(b.label) { e.perform(b.action) }.buttonStyle(PillButtonStyle(primary: b.primary))
+                        if b.hold { HoldPillButton(label: b.label) { e.perform(b.action) } }
+                        else { Button(b.label) { e.perform(b.action) }.buttonStyle(PillButtonStyle(primary: b.primary)) }
                     }
                 }
             }
@@ -590,6 +606,34 @@ struct HoldStopButton: View {
             .frame(width: 22, height: 22).background(Circle().fill(.white.opacity(0.1)))
             .overlay(Circle().trim(from: 0, to: progress).stroke(Theme.danger, style: StrokeStyle(lineWidth: 2, lineCap: .round)).rotationEffect(.degrees(-90)))
             .contentShape(Circle())
+            .onLongPressGesture(minimumDuration: seconds, maximumDistance: 30, pressing: { down in
+                if down { withAnimation(.linear(duration: seconds)) { progress = 1 } }
+                else { withAnimation(.easeOut(duration: 0.2)) { progress = 0 } }
+            }, perform: {
+                progress = 0
+                action()
+            })
+            .help("Hold for \(Int(seconds)) seconds to end early")
+    }
+}
+
+/// A notch pill button that only acts after a 2-second press; the capsule fills red while you hold.
+struct HoldPillButton: View {
+    var label: String
+    var seconds = 2.0
+    var action: () -> Void
+    @State private var progress = 0.0
+
+    var body: some View {
+        Text(label).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 13).padding(.vertical, 6.5)
+            .background(GeometryReader { gr in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.13))
+                    Capsule().fill(Theme.danger.opacity(0.75)).frame(width: gr.size.width * progress)
+                }
+            }.clipShape(Capsule()))
+            .contentShape(Capsule())
             .onLongPressGesture(minimumDuration: seconds, maximumDistance: 30, pressing: { down in
                 if down { withAnimation(.linear(duration: seconds)) { progress = 1 } }
                 else { withAnimation(.easeOut(duration: 0.2)) { progress = 0 } }

@@ -21,6 +21,22 @@ struct LockinAttributes: ActivityAttributes {
         var progress: Double
         /// Locked mode: Stop is a hold in lockin, so the island's Stop only opens it.
         var locked: Bool
+        /// The equipped skin's colors as sRGB triples (lockin green unless you've unlocked another), so the island
+        /// wears the same skin as the rest of lockin.
+        var accent: [[Double]]? = nil
+        /// One activity runs through a whole stretch (focus, break, the next session), because macOS only lets
+        /// lockin start one while it's the app in front, but updates it any time. So what it shows lives here, and
+        /// the attributes are only how it started. nil in activities from before this (they use the attributes).
+        var title: String? = nil
+        /// focus | break | done (a session just ended) | next (between sessions, the next one coming up)
+        var phase: String? = nil
+        var startDate: Date? = nil
+        /// Between sessions: when the next planned one starts, counted down.
+        var nextAt: Date? = nil
+        /// Between sessions: the next session on the plan, if there is one.
+        var nextTask: String? = nil
+        /// Right after a session: it earned a break (its card offers one), so the island does too.
+        var canBreak: Bool? = nil
     }
     var task: String
     var kind: String      // "focus" | "break"
@@ -45,6 +61,30 @@ struct AddFiveIntent: LiveActivityIntent {
     init() {}
     func perform() async throws -> some IntentResult {
         await MainActor.run { LockinURL.open("add?minutes=5") }
+        return .result()
+    }
+}
+
+/// Between sessions: take the break the last session earned (what lockin's own card offers).
+@available(macOS 27.3, *)
+struct StartBreakIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Take a break"
+    static var isDiscoverable: Bool = false
+    init() {}
+    func perform() async throws -> some IntentResult {
+        await MainActor.run { LockinURL.open("break") }
+        return .result()
+    }
+}
+
+/// Between sessions: lock in on the next planned session now.
+@available(macOS 27.3, *)
+struct StartNextIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Lock in on the next session"
+    static var isDiscoverable: Bool = false
+    init() {}
+    func perform() async throws -> some IntentResult {
+        await MainActor.run { LockinURL.open("next") }
         return .result()
     }
 }

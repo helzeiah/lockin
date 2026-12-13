@@ -233,12 +233,103 @@ enum PlanOps {
 
     // MARK: the plan box
 
+    /// One subject spread over several sessions with breaks between them: "study for my linear algebra final all
+    /// today, multiple sessions with breaks", "3 sessions of physics", "chem for 4 hours with breaks", "essay, two
+    /// 45 min blocks". The plan box and the AI planner both start here: the on-device model tends to answer these with
+    /// one session of no length (lockin then fell back to 15 minutes, or ran it to the end of the day), and the parser
+    /// alone read "3 sessions with breaks" as a task. Gives "<subject>, part 1…N", each with its length and no time:
+    /// timing puts them in the soonest gaps with the usual break after each (TodoDoc.retimed). nil when it isn't one.
+    static func spread(_ text: String, clock: PlanClock = PlanClock(now: nil),
+                       breakAfter: (Int) -> Int = { max(1, Int((Double($0) / 5).rounded())) }) -> [PlanOp]? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = t.lowercased()
+        func grab(_ m: NSTextCheckingResult, _ i: Int) -> String? {
+            guard i < m.numberOfRanges, let r = Range(m.range(at: i), in: lower) else { return nil }
+            return String(lower[r])
+        }
+        let words = ["a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+                     "couple": 2, "a couple": 2, "a couple of": 2, "couple of": 2, "few": 3, "a few": 3, "several": 3,
+                     "multiple": 3, "some": 3, "many": 4]
+        let unit = #"(?:sessions?|blocks?|chunks?|rounds?|pomodoros?|sprints?|stints?)"#
+        let countRx = #"\b(\d{1,2}|a couple of|a couple|couple of|couple|a few|few|several|multiple|some|many|one|two|three|four|five|six|seven|eight)\s+(?:(\d{2,3})\s*-?\s*(?:min(?:ute)?s?|m)\s+|(?:short|long|focus(?:ed)?|study|work)\s+)?"# + unit + #"\b"#
+        let allDayRx = #"\b(?:all\s+(?:day|today|afternoon|evening|morning|night)(?:\s+long)?|(?:the\s+)?whole\s+(?:day|afternoon|evening)|(?:for\s+)?(?:the\s+)?rest\s+of\s+(?:the\s+|my\s+)?(?:day|today|afternoon|evening|night))\b"#
+        let hoursRx = #"\b(?:for\s+)?(?:(\d+(?:\.\d+)?)|(an?|one|two|three|four|five|six|seven|eight))\s*(?:hours?|hrs?|h)\b"#
+        let breaksRx = #"(?:\b(?:with\s+|and\s+(?:take\s+)?)?(?:short\s+|regular\s+|some\s+)?breaks?(?:\s+(?:in\s+)?between(?:\s+(?:them|each|sessions))?)?\b|\bin\s+between\b|\bspread\s+(?:it\s+)?out\b|\bsplit\s+(?:it\s+|them\s+)?(?:up|into)\b)"#
+        let lenRx = #"\b(?:of|each|every)\s+(\d{2,3})\s*(?:min(?:ute)?s?|m)\b|\b(\d{2,3})\s*(?:min(?:ute)?s?|m)\s+(?:each|apiece|per)\b"#
+        let count = PlanParser.firstMatch("(?i)" + countRx, in: lower)
+        let allDay = PlanParser.has(allDayRx, lower)
+        let hours = PlanParser.firstMatch("(?i)" + hoursRx, in: lower)
+        let breaks = PlanParser.has(breaksRx, lower)
+        // A spread: a number of sessions, or all day, or hours with breaks. "Physics for 2 hours" alone stays one session.
+        let pomodoros = PlanParser.has(#"\bpomodoros\b"#, lower)
+        guard count != nil || allDay || pomodoros || (hours != nil && breaks) else { return nil }
+        guard !PlanParser.has(#"\b(?:remove|delete|drop|cancel|move|done|finished|skip|tomorrow|tmrw)\b"#, lower) else { return nil }
+
+        // Session length: "two 45 min blocks", "sessions of 45", "45 minutes each"; pomodoros are 25.
+        var len: Int? = count.flatMap { grab($0, 2) }.flatMap { Int($0) }
+        if len == nil, let m = PlanParser.firstMatch("(?i)" + lenRx, in: lower) { len = (grab(m, 1) ?? grab(m, 2)).flatMap { Int($0) } }
+        if len == nil, PlanParser.has(#"\bpomodoros?\b"#, lower) { len = 25 }
+        // How many.
+        // "Multiple" or "a few" all day means as many as fit; a number you gave is kept.
+        let vague = count.flatMap { grab($0, 1) }.map { ["multiple", "several", "some", "many", "few", "a few"].contains($0) } ?? false
+        var n: Int? = vague && allDay ? nil : count.flatMap { grab($0, 1) }.flatMap { Int($0) ?? words[$0] }
+        // Where they run: "from 2", "until 6pm", else from now (or the day's start) to the end of the day.
+        let parsed = PlanParser.parseOne(t, clock: clock)
+        let from = parsed?.start.flatMap(PlanClock.minutes) ?? clock.start
+        var until = parsed?.end.flatMap { $0 == "eod" ? clock.end : PlanClock.minutes($0) } ?? clock.end
+        // "until 5" with a start the parser read as one block from then: it ends there.
+        if parsed?.end == nil, let p = parsed, let m = p.minutes, PlanParser.has(#"\b(?:until|till|til|to)\s+\d"#, lower) { until = from + m }
+        let bounded = allDay || parsed?.end != nil || until != clock.end
+        let span = max(0, until - from)
+        if let h = hours {
+            let total = grab(h, 1).flatMap { Double($0) } ?? Double(grab(h, 2).flatMap { words[$0] } ?? 1)
+            let mins = Int(total * 60)
+            if let k = n { len = len ?? max(15, mins / max(1, k) / 5 * 5) }
+            else if let l = len { n = max(1, Int((Double(mins) / Double(l)).rounded())) }
+            else { let k = max(1, (mins + 59) / 60); n = k; len = Int((Double(mins) / Double(k) / 5).rounded()) * 5 }   // 4h: 4 × 60
+        } else if let k = n, len == nil, bounded {   // "3 sessions this afternoon until 6": share the time
+            len = min(90, max(25, (span - (k - 1) * breakAfter(50)) / max(1, k) / 5 * 5))
+        } else if n == nil {   // "all today": as many as fit
+            let l = len ?? 50
+            len = l
+            n = max(1, (span + breakAfter(l)) / (l + breakAfter(l)))
+        }
+        let k = min(max(n ?? 3, 1), 8), minutes = min(max(len ?? 50, 10), 180)
+        guard k > 1 || allDay || pomodoros || hours != nil else { return nil }
+
+        // The subject in your words, without the how: "Study for my linear algebra final all today, multiple sessions
+        // with breaks" -> "Linear algebra final".
+        var subject = t
+        let tidy = { (s: String) in
+            s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .replacingOccurrences(of: #"\s+([,.;:!?])"#, with: "$1", options: .regularExpression)
+                .trimmingCharacters(in: CharacterSet(charactersIn: " ,.;:-!?"))
+        }
+        for rx in [countRx, allDayRx, hoursRx, breaksRx, lenRx,
+                   #"\b(?:starting|from|at|until|till|til|by)\s+(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|noon|midnight|the\s+end\s+of\s+the\s+day|eod)(?![\w:])"#,
+                   #"\b(?:today|tonight|this\s+(?:morning|afternoon|evening))\b"#, #"\bpomodoros?\b"#,
+                   #"^\s*(?:(?:i|we)\s+(?:want|need|have|gotta|got)\s+to\s+|i'?m\s+(?:going\s+to|gonna)\s+|let'?s\s+|please\s+|help\s+me\s+|can\s+you\s+|plan\s+(?:me\s+)?|make\s+(?:me\s+)?|set\s+up\s+|schedule\s+)+"#,
+                   #"^\s*(?:study(?:ing)?|prep(?:ping)?|prepare|preparing|review(?:ing)?|cram(?:ming)?|work(?:ing)?|grind(?:ing)?|lock\s+in)\s+(?:for|on)\s+"#,
+                   #"^\s*(?:my|the|for|on|of)\s+"#,
+                   #"(?:\s|,)(?:and|with|in|of|for|to|,)\s*$"#] {
+            subject = tidy(subject.replacingOccurrences(of: "(?i)" + rx, with: " ", options: .regularExpression))
+        }
+        subject = tidy(subject.replacingOccurrences(of: #"(?i)^(?:my|the)\s+|(?:\s|,)(?:and|with|in|of|for)$"#, with: " ", options: .regularExpression))
+        guard subject.count >= 2, subject.contains(where: \.isLetter) else { return nil }
+        subject = subject.prefix(1).uppercased() + subject.dropFirst()
+        return (1...k).map { i in
+            PlanOp(action: "add", item: k == 1 ? subject : "\(subject), part \(i)", minutes: minutes,
+                   time: i == 1 && parsed?.start != nil ? PlanClock.hhmm(from) : "", parsed: true)
+        }
+    }
+
     /// What you typed (see PlanParser.commands) as edits on `items`, each name settled to one plan item. `lenient`, with
     /// no AI to ask: what can't be done says why in a note, and a line that reads like a new task is one. Strict (the AI
     /// planner's first look): nil as soon as any part needs the model. `current` is the running session ("make it 30");
     /// `today`: tomorrow is the next plan (on any other day, "tomorrow" isn't a move).
     static func direct(_ text: String, items: [Todo], clock: PlanClock = PlanClock(now: nil), lenient: Bool = false,
                        current: String? = nil, today: Bool = true) -> [PlanOp]? {
+        if let s = spread(text, clock: clock) { return s }
         var ops: [PlanOp] = []
         func note(_ s: String) { ops.append(PlanOp(action: "note", item: s)) }
         func add(_ p: ParsedTask, _ action: String = "add") {

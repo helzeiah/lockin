@@ -461,7 +461,7 @@ enum PlanParser {
         cache.setObject(r, forKey: pattern as NSString)
         return r
     }
-    private static func firstMatch(_ pattern: String, in s: String) -> NSTextCheckingResult? {
+    static func firstMatch(_ pattern: String, in s: String) -> NSTextCheckingResult? {
         re(pattern)?.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
     }
     private static func matches(_ pattern: String, in s: String) -> [NSTextCheckingResult] {
