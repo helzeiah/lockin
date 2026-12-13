@@ -40,7 +40,7 @@ struct LockinLiveActivity: Widget {
                             Label(ctx.state.locked && !ctx.state.isBreak ? "Stop…" : "Stop", systemImage: "stop.fill")
                         }
                     }
-                    .buttonStyle(.bordered).tint(tint(ctx))
+                    .buttonStyle(.bordered).tint(sessionTint(ctx))
                 }
             } compactLeading: {
                 SessionRing(ctx: ctx, size: 16, width: 2.6)
@@ -50,14 +50,14 @@ struct LockinLiveActivity: Widget {
             } minimal: {
                 SessionRing(ctx: ctx, size: 16, width: 2.6)
             }
-            .keylineTint(tint(ctx))
+            .keylineTint(sessionTint(ctx))
             .widgetURL(URL(string: "lockin://today"))
         }
     }
 }
 
 @available(macOS 27.3, *)
-private func tint(_ ctx: ActivityViewContext<LockinAttributes>) -> Color {
+private func sessionTint(_ ctx: ActivityViewContext<LockinAttributes>) -> Color {
     ctx.state.isBreak ? breakOrange : ctx.state.drifting ? driftRed : lockinGreen
 }
 
@@ -94,7 +94,7 @@ struct SessionRing: View {
             }
         }
         .progressViewStyle(.circular)
-        .tint(tint(ctx))
+        .tint(sessionTint(ctx))
         .frame(width: size, height: size)
     }
 }
@@ -115,6 +115,6 @@ struct MenuBarView: View {
         }
         .padding(12)
         .activityBackgroundTint(.black)
-        .activitySystemActionForegroundColor(tint(ctx))
+        .activitySystemActionForegroundColor(sessionTint(ctx))
     }
 }

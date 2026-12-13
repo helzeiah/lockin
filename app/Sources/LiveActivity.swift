@@ -22,6 +22,7 @@ enum LiveIsland {
 
 #if LOCKIN_LIVE_ACTIVITY && canImport(ActivityKit)
 import ActivityKit
+import AppKit
 
 @available(macOS 27.3, *)
 @MainActor
@@ -32,6 +33,10 @@ final class LiveActivityBridge {
     private var started: Double?
     private var last: LockinAttributes.ContentState?
     private var subs = Set<AnyCancellable>()
+    /// macOS only starts a Live Activity while lockin is the app in front ("visibility"). A session started from
+    /// the notch or by a planned start while you're in another app waits here, and starts the next time lockin
+    /// comes to the front (its menu, Today, the morning screen). lockin's own notch island shows it meanwhile.
+    private var waiting = false
 
     func attach(_ e: Engine) {
         endAll()   // anything left from before a crash or relaunch
@@ -39,7 +44,17 @@ final class LiveActivityBridge {
             .receive(on: RunLoop.main)
             .sink { [weak self, weak e] _, _, _ in if let e { self?.sync(e) } }
             .store(in: &subs)
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))
+            .sink { [weak self, weak e] _ in
+                guard let self, let e, self.waiting else { return }
+                DispatchQueue.main.async { self.sync(e) }
+            }
+            .store(in: &subs)
     }
+
+    /// True while the session is showing in the system island (or the menu bar's Live Activities).
+    var isLive: Bool { activity?.activityState == .active }
 
     private func state(_ e: Engine, _ b: ActiveBlock) -> LockinAttributes.ContentState {
         let t = Date().timeIntervalSince1970
@@ -65,9 +80,10 @@ final class LiveActivityBridge {
                                          startDate: Date(timeIntervalSince1970: b.started))
             do {
                 activity = try Activity.request(attributes: attrs, content: content)
-                started = b.started; last = s
+                started = b.started; last = s; waiting = false
             } catch {
-                NSLog("lockin: Live Activity didn't start: \(error.localizedDescription)")
+                waiting = true
+                NSLog("lockin: Live Activity didn't start yet (\(error)); trying again when lockin is in front")
             }
             return
         }
@@ -78,7 +94,7 @@ final class LiveActivityBridge {
 
     func endAll() {
         let all = Activity<LockinAttributes>.activities
-        activity = nil; started = nil; last = nil
+        activity = nil; started = nil; last = nil; waiting = false
         for a in all { Task { await a.end(nil, dismissalPolicy: .immediate) } }
     }
 }
