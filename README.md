@@ -5,7 +5,7 @@
 <p align="center">
   <b>Plan it. Lock in. Don't break the streak.</b><br>
   Take control of your day before your Mac takes it from you.<br>
-  A macOS menu bar app that lives in your notch, like a Dynamic Island.
+  A macOS menu bar app that lives in your notch, or in your Mac's Dynamic Island.
 </p>
 
 <p align="center">
@@ -16,12 +16,15 @@
 </p>
 
 <p align="center"><img src="docs/notch.png" width="820" alt="lockin in the notch and the menu bar: the session timer wraps around the notch like a Dynamic Island, and the menu shows the session"></p>
+<p align="center"><img src="docs/dynamic-island.png" width="820" alt="lockin on a MacBook with a Dynamic Island: the session's ring and time sit on either side of the camera, and tapping it opens the Live Activity with the task, a progress bar, +5 min and Stop"></p>
 
 ## What it does
 
 - **Lives in your notch and menu bar.** While you're locked in, the timer wraps around the notch like a Dynamic
   Island. Hover it for the task, tap it for controls. Planned sessions, calendar asks, check-ins and results drop out
-  of it, and the menu bar has the rest. No notch? It sits at the top of the screen.
+  of it, and the menu bar has the rest. On a Mac with a Dynamic Island it floats as a pill around the island, and
+  built from source on macOS 27.3 the session runs as a real Live Activity there, with +5 min, Stop, Break and Lock in
+  buttons. No notch? It sits at the top of the screen.
 - **Your day comes first.** The first time you use your Mac each day, your plan covers the screen. Lock in on the
   first session or start your day. Skipping takes a 3-second hold and a reason, and it goes on the record.
 - **Plan in one line.** Type `leetcode 45, essay intro 30 at 2pm` and lockin times it around your calendar, then edit
@@ -31,20 +34,29 @@
 - **Your week, planned from deadlines.** Add `physics midterm due thu 5h` to your to-do list and lockin spreads the
   work over the days before it, lightest days first, up to your usual day (worked out from your history). A test's work ends the day
   before it. It re-plans every morning, so what you miss moves forward instead of piling up.
+- **Plans that fit your real day.** lockin learns how much you usually get done and offers to trim a day that won't
+  fit, keeps the day after a big one light, and puts hard work in your best hours. Ask for "3 hours with breaks" or
+  "pomodoros" and you get real sessions with breaks between them.
 - **Daily habits.** Typing practice, a language, a workout: each gets its own streak, checked off with a tap or a
-  session.
+  session. Streaks forgive one missed day (never miss twice), and a 2-hour day banks a freeze for the next one.
 - **A block that holds.** A session allows only the few apps it needs: the ones you really worked in on similar
   tasks, or sensible ones for that kind of work. Everything else
   gets covered, and in Locked mode it gets hidden. The cover takes the keyboard too, so there's no typing around it.
+  Park a stray idea in it and get back to work. The next session of a task reopens the page or app you left it on.
 - **Earn your free time.** YouTube, games and the rest stay covered until today's plan is done and your goal is met.
   Then a reward screen tells you so, and they're yours.
 - **Accountability you can see.** When a planned session comes up, you start it, push it 10 minutes, or say no.
   Ignoring it counts as missed. Quitting lockin mid-session asks first and counts as broken. Streaks, a year of
   history, and an honest record: sessions kept, ended early and missed, mornings skipped, passes taken.
-- **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, a streak fire that changes color the
-  longer you keep it, and 14 themes you unlock and equip (Tide, Chalk, Metro, Lockdown, Vault, Eclipse…), each with its own
-  ring, numbers and windows. XP comes from active minutes (even if you stop early), with a
-  bonus for finishing, so starting one and walking away, idling or a mouse jiggler earns nothing.
+- **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, and a streak fire that changes
+  color the longer you keep it. XP comes from active minutes (even if you stop early), with a bonus for finishing, so
+  starting one and walking away, idling or a mouse jiggler earns nothing.
+- **14 themes to unlock.** Each one restyles the whole app: the island's ring and numbers, the windows, the block
+  screen and the menu-bar icon. Tide fills with water, Lockdown is hazard tape and a padlock that pops open, Vault is a
+  combination dial, Eclipse slides the moon over the sun. Classic and its four colors are free; the rest unlock as you
+  level up. Each theme also has its own sound for a finished session, if you turn theme sounds on.
+
+<p align="center"><img src="docs/themes.png" width="820" alt="The 14 themes: Classic, Tide, Chalk, Sumi, Metro, Lockdown, Phosphor, Summit, Blueprint, Fuse, Swiss, Hourglass, Vault and Eclipse, each with its ring, island pill and window colors"></p>
 
 <p align="center"><img src="docs/island.png" width="820" alt="A planned session coming up: a card drops out of the notch with Start, In 10 min and Not today"></p>
 <p align="center"><img src="docs/today.png" width="820" alt="Today: the week strip with deadlines, daily habits with streaks, and timed sessions with the apps each one allows"></p>
@@ -85,7 +97,10 @@ API keys live in the macOS Keychain.
 
 ## Build from source
 
-Needs the Xcode Command Line Tools (`xcode-select --install`). No Xcode project.
+Needs the Xcode Command Line Tools (`xcode-select --install`). No Xcode project. With the macOS 27.3 SDK on Apple
+silicon (Xcode 27.3, or point `DEVELOPER_DIR` at it), `build.sh` also builds the Live Activity widget; other builds,
+including the GitHub release, keep lockin's own island. The release isn't signed with a Developer ID, and macOS only
+runs Live Activities from apps signed for it or built on your own Mac.
 
 ```bash
 git clone https://github.com/helzeiah/lockin.git && cd lockin
@@ -97,7 +112,8 @@ git clone https://github.com/helzeiah/lockin.git && cd lockin
 `app/Sources` is the SwiftUI app. `Engine.swift` holds sessions, covers and the daily loop. `Gate.swift` is the
 morning screen, `Planner.swift` is Today, `Week.swift` plans the week from deadlines and keeps habits,
 `PlanParser.swift` reads the one-line plans, `PlanOps.swift` turns Apple Intelligence's answers into plan edits, and
-`Match.swift` picks each task's apps. `app/Helper` has the Python helper for the AI planner, the recap and free time slots. It runs on the
+`Match.swift` picks each task's apps. `ThemeArt.swift` draws the themes (shared with the Live Activity widget in
+`app/LiveActivity`). `app/Helper` has the Python helper for the AI planner, the recap and free time slots. It runs on the
 Python that ships with macOS. Pushing a `v*` tag builds a release.
 
 macOS ties permissions to the app's signature. To keep them across rebuilds, create a free local code-signing
