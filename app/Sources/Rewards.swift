@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// Levels, badges and skins, all worked out from log.jsonl, so there's nothing extra to store or sync.
+// Levels, badges and themes, all worked out from log.jsonl, so there's nothing extra to store or sync.
 //   XP only counts real work: 1 per active minute (on task, typing, clicking or scrolling), half for away time on
 //   offline-ok tasks, even when a session ends early; +10 more for one that ran its planned length (Stats.kept) mostly
 //   active, once per plan item; +25 for each day whose focused minutes (as Stats counts them, quit sessions left out)
@@ -10,7 +10,7 @@ import SwiftUI
 //   minutes still count in Stats. Lines from before v2 (Integrity) are scored the way they were then, so past XP,
 //   levels and badges don't move.
 //   Sessions must carry a valid signature (Integrity), so hand-edited log lines earn nothing, and a copied line counts once.
-//   Levels get steeper as you go (level L starts at 40·L·(L−1) XP: a good day of work is about 250). Skins unlock by level.
+//   Levels get steeper as you go (level L starts at 40·L·(L−1) XP: a good day of work is about 250). Themes unlock by level.
 
 struct Badge: Identifiable, Hashable {
     let id: String
@@ -20,44 +20,37 @@ struct Badge: Identifiable, Hashable {
     var earned: Date? = nil
 }
 
-enum SkinPattern: String { case none, aurora, carbon, diamond, circuit, embers, prism, hazard, vault }
+/// Themes (ThemeArt.swift), unlocked by level. `Skin` is their old name, and the saved keys stay "skin" (the theme)
+/// and "classicTint" (Classic's color).
+typealias Skin = ThemeLook
 
-struct Skin: Identifiable, Hashable {
-    let id: String
-    let name: String
-    let level: Int
-    let colors: [Color]
-    var pattern: SkinPattern = .none
-    var color: Color { colors[0] }
-    var fancy: Bool { pattern != .none }
-
-    static let all: [Skin] = [
-        Skin(id: "green", name: "Lockin green", level: 1, colors: [Color(red: 0.21, green: 0.84, blue: 0.48)]),
-        Skin(id: "ocean", name: "Ocean", level: 3, colors: [Color(red: 0.25, green: 0.66, blue: 1.0)]),
-        Skin(id: "sunset", name: "Sunset", level: 5, colors: [Color(red: 1.0, green: 0.55, blue: 0.25)]),
-        Skin(id: "lockdown", name: "Lockdown", level: 6, colors: [Color(red: 1.0, green: 0.78, blue: 0.1), Color(red: 1.0, green: 0.6, blue: 0.05)], pattern: .hazard),
-        Skin(id: "violet", name: "Violet", level: 7, colors: [Color(red: 0.66, green: 0.48, blue: 1.0)]),
-        Skin(id: "aurora", name: "Aurora", level: 9, colors: [Color(red: 0.25, green: 0.95, blue: 0.65), Color(red: 0.2, green: 0.75, blue: 1.0), Color(red: 0.72, green: 0.45, blue: 1.0)], pattern: .aurora),
-        Skin(id: "carbon", name: "Carbon", level: 11, colors: [Color(red: 0.86, green: 0.88, blue: 0.92), Color(red: 0.55, green: 0.58, blue: 0.64)], pattern: .carbon),
-        Skin(id: "bullion", name: "Bullion", level: 13, colors: [Color(red: 1.0, green: 0.86, blue: 0.4), Color(red: 0.85, green: 0.6, blue: 0.15)], pattern: .diamond),
-        Skin(id: "vault", name: "Vault", level: 14, colors: [Color(red: 0.85, green: 0.89, blue: 0.94), Color(red: 0.5, green: 0.56, blue: 0.64)], pattern: .vault),
-        Skin(id: "circuit", name: "Circuit", level: 15, colors: [Color(red: 0.2, green: 1.0, blue: 0.95), Color(red: 0.15, green: 0.6, blue: 1.0)], pattern: .circuit),
-        Skin(id: "inferno", name: "Inferno", level: 18, colors: [Color(red: 1.0, green: 0.85, blue: 0.3), Color(red: 1.0, green: 0.45, blue: 0.1), Color(red: 0.9, green: 0.15, blue: 0.2)], pattern: .embers),
-        Skin(id: "prism", name: "Prism", level: 20, colors: [Color(red: 1.0, green: 0.45, blue: 0.55), Color(red: 1.0, green: 0.8, blue: 0.35), Color(red: 0.4, green: 1.0, blue: 0.6), Color(red: 0.35, green: 0.7, blue: 1.0), Color(red: 0.75, green: 0.5, blue: 1.0)], pattern: .prism),
-    ]
-    /// The equipped skin, if you've unlocked it (your level is remembered whenever rewards are worked out).
-    static var current: Skin {
-        let id = UserDefaults.standard.string(forKey: "skin") ?? "green"
-        let level = max(1, UserDefaults.standard.integer(forKey: "rewardLevel"))
-        guard let s = all.first(where: { $0.id == id }), s.level <= level else { return all[0] }
-        return s
+extension ThemeLook {
+    /// The equipped theme, if you've unlocked it (your level is remembered whenever rewards are worked out). Saves from
+    /// before themes: the plain-color skins are Classic's colors now, free for everyone, and the retired pattern skins
+    /// (Aurora, Carbon, Bullion, Circuit, Inferno, Prism) fall back to Classic.
+    static var current: ThemeLook {
+        let d = UserDefaults.standard
+        var id = d.string(forKey: "skin") ?? "classic", tint = d.string(forKey: "classicTint")
+        if classicTints.contains(where: { $0.id == id }) { tint = tint ?? id; id = "classic" }
+        let level = max(1, d.integer(forKey: "rewardLevel"))
+        guard let t = all.first(where: { $0.id == id }), t.level <= level else { return with("classic", tint: tint) }
+        return with(t.id, tint: tint)
     }
-    /// Puts a skin on everywhere at once: every lockin view is keyed to the skin, so it redraws, cross-fading.
-    @MainActor static func equip(_ id: String) {
+    /// Puts a theme on everywhere at once: every lockin view is keyed to it, so it redraws, cross-fading.
+    /// `tint` picks Classic's color.
+    @MainActor static func equip(_ id: String, tint: String? = nil) {
         UserDefaults.standard.set(id, forKey: "skin")
-        withAnimation(.easeInOut(duration: 0.45)) { Engine.shared.skinId = Skin.current.id }
+        if let tint { UserDefaults.standard.set(tint, forKey: "classicTint") }
+        withAnimation(.easeInOut(duration: 0.45)) { Engine.shared.skinId = current.key }   // the island's Live Activity too
     }
     static func noteLevel(_ level: Int) { UserDefaults.standard.set(level, forKey: "rewardLevel") }
+    /// Changes whenever the look does (Classic's color included), for views keyed to it.
+    var key: String { id + "." + tint }
+    /// The theme's own sound when a session finishes. Off until you turn it on.
+    static var soundsOn: Bool {
+        get { UserDefaults.standard.bool(forKey: "themeSounds") }
+        set { UserDefaults.standard.set(newValue, forKey: "themeSounds") }
+    }
 }
 
 /// What one session earned, for the bar on its card: total XP before and after, and where it came from.
@@ -604,132 +597,73 @@ struct Embers: View {
     }
 }
 
-// MARK: - Skin patterns
+// MARK: - Theme surfaces
 
-/// A skin's texture, drawn with Canvas: carbon weave, diamond plate, circuit traces, embers, prism bands, aurora.
-struct PatternView: View {
-    var skin: Skin
+/// The current theme washed over a dark background (the island, the morning screen, cards): a soft glow of its color
+/// from below. Classic in green adds nothing, so lockin looks clean until you pick something.
+struct SkinWash: View {
+    var strength: Double = 1
     var body: some View {
-        Canvas { ctx, sz in
-            let c = skin.colors
-            switch skin.pattern {
-            case .none: break
-            case .aurora:
-                for (i, col) in c.enumerated() {
-                    var p = Path()
-                    let y0 = sz.height * (0.25 + 0.25 * CGFloat(i))
-                    p.move(to: CGPoint(x: 0, y: y0))
-                    stride(from: 0.0, through: Double(sz.width), by: 8).forEach { x in
-                        p.addLine(to: CGPoint(x: x, y: Double(y0) + sin(x / 40 + Double(i)) * 14))
-                    }
-                    ctx.stroke(p, with: .color(col.opacity(0.35)), style: StrokeStyle(lineWidth: 18, lineCap: .round))
-                }
-            case .carbon:
-                let s: CGFloat = 6
-                for y in stride(from: 0, to: sz.height, by: s) {
-                    for x in stride(from: 0, to: sz.width, by: s) {
-                        let odd = (Int(x / s) + Int(y / s)) % 2 == 0
-                        ctx.fill(Path(CGRect(x: x, y: y, width: s, height: s / 2)), with: .color(.white.opacity(odd ? 0.07 : 0.025)))
-                        ctx.fill(Path(CGRect(x: x, y: y + s / 2, width: s, height: s / 2)), with: .color(.white.opacity(odd ? 0.025 : 0.07)))
-                    }
-                }
-            case .diamond:
-                let s: CGFloat = 14
-                for y in stride(from: 0, to: sz.height, by: s) {
-                    for x in stride(from: 0, to: sz.width, by: s) {
-                        let shift = Int(y / s) % 2 == 0 ? 0 : s / 2
-                        let r = CGRect(x: x + shift, y: y + 3, width: 7, height: 2.5)
-                        let spin = CGAffineTransform(translationX: -r.midX, y: -r.midY).concatenating(CGAffineTransform(rotationAngle: .pi / 4))
-                            .concatenating(CGAffineTransform(translationX: r.midX, y: r.midY))
-                        ctx.fill(Path(roundedRect: r, cornerRadius: 1.2).applying(spin), with: .color(c[0].opacity(0.22)))
-                    }
-                }
-            case .circuit:
-                var p = Path()
-                for i in 0..<Int(sz.width / 22) + 1 {
-                    let x = CGFloat(i) * 22 + 6
-                    let turn = CGFloat((i * 37) % 60) + 20
-                    p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x, y: turn))
-                    p.addLine(to: CGPoint(x: x + 11, y: turn + 11)); p.addLine(to: CGPoint(x: x + 11, y: sz.height))
-                    ctx.fill(Path(ellipseIn: CGRect(x: x + 8.5, y: turn + 8.5, width: 5, height: 5)), with: .color(c[0].opacity(0.5)))
-                }
-                ctx.stroke(p, with: .color(c[0].opacity(0.22)), lineWidth: 1.2)
-            case .embers:
-                for i in 0..<Int(sz.width * sz.height / 900) {
-                    let seed = Double(i) * 78.233
-                    let x = CGFloat((sin(seed) + 1) / 2) * sz.width, y = CGFloat((cos(seed * 1.7) + 1) / 2) * sz.height
-                    let r = CGFloat(1 + (sin(seed * 3) + 1))
-                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)), with: .color(c[i % c.count].opacity(0.45)))
-                }
-            case .hazard:     // security tape: diagonal amber stripes
-                let w: CGFloat = 16
-                for i in stride(from: -Int(sz.height / w) - 2, through: Int(sz.width / w) + 2, by: 2) {
-                    var p = Path()
-                    let x = CGFloat(i) * w
-                    p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x + w, y: 0))
-                    p.addLine(to: CGPoint(x: x + w - sz.height, y: sz.height)); p.addLine(to: CGPoint(x: x - sz.height, y: sz.height))
-                    ctx.fill(p, with: .color(c[0].opacity(0.06)))
-                }
-            case .vault:      // brushed steel, rivets, and a combination dial in the corner
-                var y: CGFloat = 0, k = 0
-                while y < sz.height {
-                    ctx.fill(Path(CGRect(x: 0, y: y, width: sz.width, height: 1)), with: .color(.white.opacity(k % 3 == 0 ? 0.035 : 0.015)))
-                    y += 3; k += 1
-                }
-                for yy in stride(from: CGFloat(18), to: sz.height, by: 64) {
-                    for xx in stride(from: CGFloat(18), to: sz.width, by: 64) {
-                        ctx.fill(Path(ellipseIn: CGRect(x: xx - 2.5, y: yy - 2.5, width: 5, height: 5)), with: .color(.white.opacity(0.14)))
-                        ctx.fill(Path(ellipseIn: CGRect(x: xx - 1.4, y: yy - 2, width: 2, height: 2)), with: .color(.white.opacity(0.22)))
-                    }
-                }
-                guard sz.width > 420 else { break }   // the dial only on big panels, not the sidebar
-                let o = CGPoint(x: sz.width - 46, y: sz.height - 46)
-                for rr in [CGFloat(54), CGFloat(38)] {
-                    ctx.stroke(Path(ellipseIn: CGRect(x: o.x - rr, y: o.y - rr, width: rr * 2, height: rr * 2)), with: .color(c[0].opacity(0.16)), lineWidth: 1.2)
-                }
-                for i in 0..<60 {
-                    let a = Double(i) / 60 * 2 * Double.pi
-                    let inner: CGFloat = i % 5 == 0 ? 43 : 48
-                    var p = Path()
-                    p.move(to: CGPoint(x: o.x + CGFloat(cos(a)) * inner, y: o.y + CGFloat(sin(a)) * inner))
-                    p.addLine(to: CGPoint(x: o.x + CGFloat(cos(a)) * 54, y: o.y + CGFloat(sin(a)) * 54))
-                    ctx.stroke(p, with: .color(c[0].opacity(0.18)), lineWidth: 1)
-                }
-            case .prism:
-                let w: CGFloat = 26
-                for i in -Int(sz.height / w)...Int(sz.width / w) + 2 {
-                    var p = Path()
-                    let x = CGFloat(i) * w
-                    p.move(to: CGPoint(x: x, y: 0)); p.addLine(to: CGPoint(x: x + w, y: 0))
-                    p.addLine(to: CGPoint(x: x + w - sz.height, y: sz.height)); p.addLine(to: CGPoint(x: x - sz.height, y: sz.height))
-                    ctx.fill(p, with: .color(c[(i % c.count + c.count) % c.count].opacity(0.13)))
-                }
+        let s = Skin.current
+        Group {
+            if s.fancy, let w = s.wash {
+                LinearGradient(colors: [w.opacity(min(1, 0.55 * strength)), w.opacity(0.12 * strength)], startPoint: .bottom, endPoint: .top)
+            } else if !s.fancy && s.tint != "green" {
+                LinearGradient(colors: [s.color.opacity(0.14 * strength), s.color.opacity(0.05 * strength)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
             }
         }
         .allowsHitTesting(false)
     }
 }
 
-/// The current skin washed over a background: a soft tint of its colors plus its texture. The default skin adds
-/// nothing, so lockin looks clean until you unlock and pick something.
-struct SkinWash: View {
-    var strength: Double = 1
+/// A themed window's background. Classic: the system material (with its color washed over it). Every other theme
+/// paints its own: chalkboard, paper, blueprint, brushed steel, and sets the window light or dark to match.
+struct ThemeSurface: View {
+    var sidebar = false
     var body: some View {
         let s = Skin.current
-        if s.id != "green" {
-            ZStack {
-                LinearGradient(colors: [s.color.opacity(0.14 * strength), (s.colors.last ?? s.color).opacity(0.05 * strength)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                if s.fancy { PatternView(skin: s).opacity(min(1, 0.65 * strength)) }
+        ZStack {
+            if s.fancy, let top = s.windowTop {
+                if sidebar { (s.sidebar ?? top) } else { LinearGradient(colors: [top, s.windowBottom ?? top], startPoint: .top, endPoint: .bottom) }
+                ThemeTexture(look: s, sidebar: sidebar)
+            } else {
+                VisualEffect(material: sidebar ? .sidebar : .underWindowBackground)
+                SkinWash()
             }
-            .allowsHitTesting(false)
         }
+        .background(WindowAppearance(light: s.fancy ? s.light : nil))
+        .allowsHitTesting(false)
     }
 }
 
-/// A lockin window's background: the system material with the skin over it.
+/// A lockin window's background.
 struct AppBackground: View {
-    var body: some View { ZStack { VisualEffect(material: .underWindowBackground); SkinWash() } }
+    var body: some View { ThemeSurface() }
+}
+
+extension View {
+    /// A lockin window in the current theme: its background, accent and text color.
+    func themedWindow() -> some View {
+        let s = Skin.current
+        return background(AppBackground().ignoresSafeArea()).tint(s.accent).foregroundStyle(s.ink ?? .primary)
+    }
+}
+
+/// Sets the window it's in light or dark (nil: follow the system), for themes with their own windows.
+struct WindowAppearance: NSViewRepresentable {
+    var light: Bool?
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ v: Probe, context: Context) { v.light = light }
+    final class Probe: NSView {
+        var light: Bool? { didSet { apply() } }
+        override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); apply() }
+        private func apply() {
+            guard let w = window else { return }
+            let a = light.map { NSAppearance(named: $0 ? .aqua : .darkAqua) } ?? nil
+            if w.appearance?.name != a?.name { w.appearance = a }
+        }
+    }
 }
 
 // MARK: - Rewards views
@@ -791,41 +725,67 @@ struct BadgeGrid: View {
     }
 }
 
-/// Your skins. Nothing changes until you equip one: unlocked skins get an Equip button, locked ones show their level.
+/// Your themes, each shown as a little island running a session in it. Nothing changes until you equip one:
+/// unlocked themes get an Equip button, locked ones show their level. Classic has its four colors, free.
 struct SkinPicker: View {
     var level: Int
-    @State private var current = Skin.current.id
+    @State private var current = Skin.current.key
+    @State private var sounds = Skin.soundsOn
     var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
-            ForEach(Skin.all) { s in card(s) }
+        VStack(alignment: .leading, spacing: 12) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(ThemeLook.all) { t in card(t) }
+            }
+            Toggle(isOn: $sounds) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Theme sounds").font(.system(size: 12.5, weight: .medium))
+                    Text("Each theme's own sound when a session finishes: a bottle for Tide, a dial for Vault.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.switch).controlSize(.small)
+            .onChange(of: sounds) { _, on in Skin.soundsOn = on }
         }
     }
-    /// Locked skins you're close to (the next two) show what they look like; the rest stay a mystery until you're near.
-    private var nearby: Set<String> { Set(Skin.all.filter { $0.level > level }.prefix(2).map(\.id)) }
+    /// Locked themes you're close to (the next two) show what they look like; the rest stay a mystery until you're near.
+    private var nearby: Set<String> { Set(ThemeLook.all.filter { $0.level > level }.prefix(2).map(\.id)) }
 
-    private func card(_ s: Skin) -> some View {
-        let open = level >= s.level, on = current == s.id, revealed = open || nearby.contains(s.id)
+    private func card(_ t: ThemeLook) -> some View {
+        let open = level >= t.level, on = current.hasPrefix(t.id + "."), revealed = open || nearby.contains(t.id)
+        let shown = t.id == "classic" ? Skin.with("classic", tint: on ? Skin.current.tint : "green") : t
         return VStack(alignment: .leading, spacing: 8) {
             ZStack {
                 if revealed {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(s.colors.count > 1 ? AnyShapeStyle(LinearGradient(colors: s.colors, startPoint: .topLeading, endPoint: .bottomTrailing)) : AnyShapeStyle(s.color))
-                    if s.fancy { PatternView(skin: s).clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous)).blendMode(.overlay) }
+                    ThemeTile(look: shown)
                 } else {
                     RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.08))
                     Text("?").font(.system(size: 22, weight: .bold, design: .rounded)).foregroundStyle(.tertiary)
                 }
                 if !open && revealed {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.black.opacity(0.55))
+                    RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.black.opacity(0.5))
                     Image(systemName: "lock.fill").font(.system(size: 14, weight: .bold)).foregroundStyle(.white.opacity(0.85))
                 }
             }
-            .frame(height: 50)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(revealed ? s.name : "Mystery skin").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+            .frame(height: 64)
+            HStack(alignment: .firstTextBaseline) {
+                Text(revealed ? t.name : "Mystery theme").font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
                     .foregroundStyle(revealed ? .primary : .tertiary)
-                Text(open ? (s.fancy ? "Pattern" : "Color") : revealed ? "Unlocks at level \(s.level)" : "Get closer to see it")
-                    .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if t.id == "classic" {
+                    HStack(spacing: 4) {
+                        ForEach(ThemeLook.classicTints, id: \.id) { c in
+                            let picked = on && Skin.current.tint == c.id
+                            Button { Skin.equip("classic", tint: c.id); current = Skin.current.key } label: {
+                                Circle().fill(c.color).frame(width: 11, height: 11)
+                                    .overlay(Circle().strokeBorder(.white.opacity(picked ? 0.95 : 0), lineWidth: 1.5))
+                                    .padding(1).overlay(Circle().strokeBorder(c.color.opacity(picked ? 0.8 : 0), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain).help(c.name)
+                        }
+                    }
+                } else if !open && revealed {
+                    Text("Level \(t.level)").font(.system(size: 10.5)).foregroundStyle(.secondary)
+                }
             }
             Group {
                 if on {
@@ -833,18 +793,42 @@ struct SkinPicker: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(Capsule().strokeBorder(Theme.accent.opacity(0.6)))
                 } else if open {
-                    Button { Skin.equip(s.id); current = s.id } label: { Text("Equip").frame(maxWidth: .infinity) }
+                    Button { Skin.equip(t.id); current = Skin.current.key } label: { Text("Equip").frame(maxWidth: .infinity) }
                         .buttonStyle(SecondaryButtonStyle())
                 } else {
-                    Label("Level \(s.level)", systemImage: "lock.fill").font(.system(size: 11.5)).foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity).padding(.vertical, 5)
+                    Label(revealed ? "Unlocks at level \(t.level)" : "Level \(t.level)", systemImage: "lock.fill").font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary).lineLimit(1).frame(maxWidth: .infinity).padding(.vertical, 5)
                 }
             }
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.card))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(on ? Theme.accent.opacity(0.7) : .clear, lineWidth: 1.5))
-        .opacity(open ? 1 : revealed ? 0.8 : 0.55)
-        .help(open ? s.name : revealed ? "Unlocks at level \(s.level)" : "A mystery skin at level \(s.level)")
+        .opacity(open ? 1 : revealed ? 0.85 : 0.55)
+        .help(open ? t.name : revealed ? "Unlocks at level \(t.level)" : "A mystery theme at level \(t.level)")
+    }
+}
+
+/// A theme in miniature: its window color, and an island pill with its ring and time.
+struct ThemeTile: View {
+    var look: ThemeLook
+    var body: some View {
+        ZStack {
+            if let top = look.windowTop {
+                LinearGradient(colors: [top, look.windowBottom ?? top], startPoint: .top, endPoint: .bottom)
+                ThemeTexture(look: look)
+            } else {
+                LinearGradient(colors: [look.accent.opacity(0.35), look.accent.opacity(0.12)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+            HStack(spacing: 6) {
+                ThemeRing(look: look, progress: 0.62, size: 15, behind: .black)
+                Text("24:10").font(look.time(11.5)).monospacedDigit().foregroundStyle(.white)
+            }
+            .padding(.horizontal, 9).padding(.vertical, 5)
+            .background(Capsule().fill(.black))
+            .environment(\.colorScheme, .dark)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
     }
 }

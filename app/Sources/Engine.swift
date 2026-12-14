@@ -92,8 +92,9 @@ final class Engine: ObservableObject {
     /// The stats drop-down under the notch.
     @Published var statsShown = false
     @Published var plannerTab: PlannerTab = .plan
-    /// The skin on right now. Views key themselves to it, so equipping one redraws everything (see Skin.equip).
-    @Published var skinId = Skin.current.id
+    /// The theme on right now (and Classic's color). Views key themselves to it, so equipping one redraws everything
+    /// (see Skin.equip).
+    @Published var skinId = Skin.current.key
     @Published var planDay: PlanDay = .today
     @Published var flash: Flash?
     private var flashTask: DispatchWorkItem?
@@ -739,7 +740,7 @@ final class Engine: ObservableObject {
         if rAfter.level > rBefore.level {   // the card plays the fanfare when its bar crosses into the new level
             let skin = Skin.all.last { $0.level > rBefore.level && $0.level <= rAfter.level }
             show(Card(icon: "emblem:\(rAfter.level)", tint: "green", title: "Level \(rAfter.level) · \(rAfter.title)",
-                      subtitle: skin.map { "Unlocked the \($0.name) skin" } ?? "", lines: lines,
+                      subtitle: skin.map { "Unlocked the \($0.name) theme" } ?? "", lines: lines,
                       buttons: (skin.map { [CardButton(label: "Equip \($0.name)", action: .equipSkin($0.id))] } ?? [CardButton(label: "See rewards", action: .openStats)])
                         + breakButtons, xp: xp))
             return
@@ -756,7 +757,9 @@ final class Engine: ObservableObject {
             return
         }
         if completed {
-            play(hitGoal ? "Hero" : "Glass", volume: hitGoal ? 0.5 : 0.45)
+            // With theme sounds on, the theme's own (Tide's bottle, Vault's dial); else the usual.
+            let themed = Skin.soundsOn ? Skin.current.sound : nil
+            play(themed ?? (hitGoal ? "Hero" : "Glass"), volume: hitGoal ? 0.5 : 0.45)
             let idleNote = idleMin >= 2 ? " · \(idleMin) idle min didn't count" : ""
             let line = hitGoal ? "Today counts · \(st.streak)-day streak" : "\(fmtMinutes(st.todayMinutes)) today" + (st.todayMinutes < goal ? " · \(goal - st.todayMinutes) min to make today count" : "")
             show(Card(icon: hitGoal ? "flame.fill" : "checkmark.circle.fill", tint: hitGoal ? "orange" : "green",

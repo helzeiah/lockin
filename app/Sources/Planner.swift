@@ -169,7 +169,7 @@ struct TodayView: View {
             composer
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppBackground())
+        .themedWindow()
         .onChange(of: e.planDay) { _, _ in editingId = nil }
     }
 
@@ -181,7 +181,7 @@ struct TodayView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(dayDate.formatted(.dateTime.weekday(.wide).month(.wide).day()))
                         .font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
-                    Text(day.name).font(.system(size: 28, weight: .bold)).tracking(-0.5)
+                    Text(Skin.current.upperHeads ? day.name.uppercased() : day.name).font(Skin.current.head(28)).tracking(Skin.current.fancy ? 0 : -0.5)
                 }
                 Spacer()
                 if !day.isLater { LightDayToggle(day: day) }
@@ -292,7 +292,7 @@ struct SessionBanner: View {
         if let b = e.block {
             HStack(spacing: 14) {
                 Ring(progress: e.progress, color: e.isBreak ? Theme.flame : (e.drifting ? Theme.danger : Theme.accent), size: 38, width: 4,
-                     track: Color.primary.opacity(0.1))
+                     track: Color.primary.opacity(0.1), face: .big)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(e.isBreak ? "Break" : (b.task ?? "Locked in")).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     Text((e.isPaused ? "Paused · " : "") + "\(fmtTime(e.remaining)) left").font(Theme.number(12, .medium)).foregroundStyle(.secondary).monospacedDigit()

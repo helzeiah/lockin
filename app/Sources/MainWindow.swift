@@ -53,6 +53,7 @@ struct MainView: View {
             .navigationSplitViewStyle(.balanced)
             .toolbar(removing: .sidebarToggle)
             .tint(Theme.accent)
+            .foregroundStyle(Skin.current.ink ?? .primary)
             .id(e.skinId)
             .transition(.opacity)
         }
@@ -81,7 +82,7 @@ struct MainView: View {
         }
         .padding(.horizontal, 10).padding(.top, 38).padding(.bottom, 10)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(SkinWash(strength: 1.1).ignoresSafeArea())
+        .background(ThemeSurface(sidebar: true).ignoresSafeArea())
     }
 
     private func row(_ t: PlannerTab) -> some View {
@@ -117,7 +118,7 @@ struct MainView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(AppBackground())
+            .themedWindow()
             // The window (and this model) lasts as long as the app, so the pages catch up with config.json when they
             // show and whenever it changes under them (setup, "Don't ask again" on the breaks question).
             .onAppear { settings.reload() }

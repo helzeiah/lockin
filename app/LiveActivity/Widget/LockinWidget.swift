@@ -1,5 +1,5 @@
 // The widget extension that draws lockin's Live Activity in macOS's Dynamic Island. It wears lockin's own look:
-// the same ring (round caps, skin gradient), rounded numerals, white-on-black, quiet translucent buttons.
+// the equipped theme's ring, numbers and bar (ThemeArt.swift, compiled in here too), white-on-black, quiet buttons.
 // Built only with the macOS 27.3+ SDK. See app/LiveActivity/README-build.md.
 import ActivityKit
 import AppIntents
@@ -63,7 +63,7 @@ struct LockinLiveActivity: Widget {
                                 }
                                 if ctx.state.nextTask != nil {
                                     Button(intent: StartNextIntent()) { Label("Lock in", systemImage: "lock.fill") }
-                                        .buttonStyle(IslandButton(primary: true, tint: look.accent))
+                                        .buttonStyle(IslandButton(primary: true, tint: look.accent, ink: look.theme.onAccent))
                                 }
                             }
                         }
@@ -103,26 +103,37 @@ struct Look {
     let accent: Color
     /// Between sessions, under the title: the next session.
     let nextLine: String?
+    /// The equipped theme (Classic in its color for activities from before themes).
+    let theme: ThemeLook
+    /// Drawn in the theme's own ring and bar: a theme other than Classic, and not on a break or drifting (those keep
+    /// lockin's orange and red).
+    var themed: Bool { theme.fancy && phase != "break" && key != "drift" }
 
     init(_ ctx: ActivityViewContext<LockinAttributes>) { self.init(ctx.state, ctx.attributes) }
     init(_ s: LockinAttributes.ContentState, _ attrs: LockinAttributes) {
         skin = (s.accent ?? []).compactMap { $0.count == 3 ? Color(red: $0[0], green: $0[1], blue: $0[2]) : nil }
-        let accent = skin.first ?? Palette.green
+        let parts = (s.theme ?? "").split(separator: ".", maxSplits: 1).map(String.init)
+        let theme = ThemeLook.with(parts.first ?? "classic", tint: parts.count > 1 ? parts[1] : nil)
+        self.theme = theme
+        let accent = s.theme != nil ? theme.accent : skin.first ?? Palette.green
         self.accent = accent
         let phase = s.phase ?? (s.isBreak || attrs.kind == "break" ? "break" : "focus")
         self.phase = phase
         color = phase == "break" ? Palette.flame : s.drifting ? Palette.danger : accent
-        gradient = phase != "break" && !s.drifting && skin.count > 1
+        gradient = s.theme == nil && phase != "break" && !s.drifting && skin.count > 1
         progress = phase == "done" || phase == "next" ? 1 : min(1, max(0, s.progress))
         title = s.title ?? (phase == "break" ? "Break" : attrs.task)
         key = s.drifting ? "drift" : s.paused ? "paused" : phase
         nextLine = phase == "done" ? s.nextTask.map { "Next: \($0)" } : nil
-        if phase == "done" { status = s.canBreak == true ? "Done · nice work" : "Session ended"; statusColor = s.canBreak == true ? accent : .white.opacity(0.55) }
+        if phase == "done" {
+            status = s.canBreak == true ? (theme.fancy ? theme.done : "Done · nice work") : "Session ended"
+            statusColor = s.canBreak == true ? accent : .white.opacity(0.55)
+        }
         else if phase == "next" { status = s.nextAt != nil ? "Up next" : "Break's over"; statusColor = .white.opacity(0.55) }
         else if s.drifting { status = "Drifting · back to it"; statusColor = Palette.danger }
         else if s.paused { status = "Paused"; statusColor = .white.opacity(0.55) }
         else if phase == "break" { status = "On a break"; statusColor = Palette.flame.opacity(0.9) }
-        else { status = s.locked ? "Locked in" : "Focusing"; statusColor = .white.opacity(0.55) }
+        else { status = s.locked ? theme.status : "Focusing"; statusColor = .white.opacity(0.55) }
     }
 
     var stroke: AnyShapeStyle {
@@ -141,12 +152,17 @@ struct LockinRing: View {
     var width: CGFloat
     var body: some View {
         ZStack {
-            Circle().stroke(Color.white.opacity(0.18), lineWidth: width)
-            Circle().trim(from: 0, to: max(0.001, look.progress))
-                .stroke(look.stroke, style: StrokeStyle(lineWidth: width, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+            if look.themed {
+                ThemeRing(look: look.theme, progress: look.progress, size: size, behind: .black)
+            } else {
+                Circle().stroke(Color.white.opacity(0.18), lineWidth: width)
+                Circle().trim(from: 0, to: max(0.001, look.progress))
+                    .stroke(look.stroke, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
         }
         .frame(width: size, height: size)
+        .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.8), value: look.progress)
         .animation(.easeInOut(duration: 0.6), value: look.key)
     }
@@ -157,13 +173,20 @@ struct LockinRing: View {
 struct ProgressBar: View {
     let look: Look
     var body: some View {
-        GeometryReader { gr in
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.12))
-                Capsule().fill(look.fill).frame(width: max(4, gr.size.width * look.progress))
+        Group {
+            if look.themed {
+                ThemeBar(look: look.theme, progress: look.progress)
+            } else {
+                GeometryReader { gr in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(.white.opacity(0.12))
+                        Capsule().fill(look.fill).frame(width: max(4, gr.size.width * look.progress))
+                    }
+                }
+                .frame(height: 3)
             }
         }
-        .frame(height: 3)
+        .environment(\.colorScheme, .dark)
         .animation(.easeInOut(duration: 0.8), value: look.progress)
         .animation(.easeInOut(duration: 0.6), value: look.key)
     }
@@ -175,8 +198,9 @@ struct ProgressBar: View {
 struct SkinWash: View {
     let look: Look
     var body: some View {
-        let colors = look.gradient ? look.skin : [look.color]
-        let strength = look.key == "focus" && !look.gradient && look.skin.count <= 1 ? 0.10 : 0.2
+        let wash = look.themed ? look.theme.wash : nil
+        let colors = wash.map { [$0] } ?? (look.gradient ? look.skin : [look.color])
+        let strength = wash != nil ? 0.6 : look.key == "focus" && !look.gradient && look.skin.count <= 1 ? 0.10 : 0.2
         LinearGradient(colors: colors.map { $0.opacity(strength) }, startPoint: .leading, endPoint: .trailing)
             .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .white, location: 1)],
                                  startPoint: .top, endPoint: .bottom))
@@ -214,11 +238,11 @@ struct TimeLeft: View {
                 }
             }
         }
-        .font(.system(size: size, weight: .semibold, design: .rounded))
+        .font(look.theme.time(size))
         .monospacedDigit()
         .multilineTextAlignment(.trailing)
         .lineLimit(1).minimumScaleFactor(0.75)   // "1:15:00" stays on one line
-        .foregroundStyle(state.drifting ? Palette.danger : state.paused ? .white.opacity(0.55) : .white)
+        .foregroundStyle(state.drifting ? Palette.danger : state.paused ? .white.opacity(0.55) : look.themed && look.theme.id == "phosphor" ? look.accent : .white)
         .frame(maxWidth: size * 5.2, alignment: .trailing)
         .contentTransition(.numericText(countsDown: true))
         .animation(.easeInOut(duration: 0.6), value: look.key)
@@ -230,13 +254,15 @@ struct IslandButton: ButtonStyle {
     /// lockin's primary action: the accent fill with dark text, as on its cards.
     var primary = false
     var tint: Color = .white
+    /// Text on the primary fill: the theme's (dark on the green).
+    var ink: Color = .black.opacity(0.88)
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 12.5, weight: .semibold))
             .labelStyle(.titleAndIcon)
             .padding(.horizontal, 14).padding(.vertical, 6.5)
             .frame(maxWidth: .infinity)
-            .foregroundStyle(primary ? Color.black.opacity(0.88) : .white)
+            .foregroundStyle(primary ? ink : .white)
             .background(Capsule().fill(primary ? tint.opacity(configuration.isPressed ? 0.8 : 1)
                                                : Color.white.opacity(configuration.isPressed ? 0.24 : 0.13)))
     }

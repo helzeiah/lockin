@@ -39,15 +39,16 @@ struct MenuContent: View {
             .padding(.horizontal, 6).padding(.vertical, 6)
         }
         .frame(width: 300)
-        .background(SkinWash(strength: 1.3).id(e.skinId))
+        .background(Group { if Skin.current.fancy { ThemeSurface() } else { SkinWash(strength: 1.3) } }.id(e.skinId))
         .tint(Theme.accent)
+        .foregroundStyle(Skin.current.ink ?? .primary)
     }
 
     @ViewBuilder private var current: some View {
         if let b = e.block {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 12) {
-                    Ring(progress: e.progress, color: e.isBreak ? Theme.flame : e.drifting ? Theme.danger : Theme.accent, size: 34, width: 3.5)
+                    Ring(progress: e.progress, color: e.isBreak ? Theme.flame : e.drifting ? Theme.danger : Theme.accent, size: 34, width: 3.5, face: .big)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(e.isBreak ? "Break" : (b.task ?? "Locked in")).font(.system(size: 13.5, weight: .semibold)).lineLimit(2)
                         if e.isBreak { Text("Back soon").font(.system(size: 11.5)).foregroundStyle(.secondary) }
@@ -199,7 +200,23 @@ enum MenuIcon {
     @MainActor static func image(for e: Engine) -> NSImage {
         let mode: Mode = e.block == nil ? .free : e.drifting ? .drifting : e.isBreak ? .onBreak : .locked
         let tint = mode == .drifting ? "red" : mode == .onBreak ? "orange" : "green"
-        return image(mode, progress: e.progress, color: NSColor(tintColor(tint)), key: Skin.current.id)
+        let look = Skin.current
+        if mode == .locked && look.fancy { return themed(look, progress: e.progress) }
+        return image(mode, progress: e.progress, color: NSColor(tintColor(tint)), key: look.key)
+    }
+
+    /// Locked in with a theme: the theme's own small ring (Tide's water, Lockdown's tape, the hourglass).
+    @MainActor private static func themed(_ look: ThemeLook, progress: Double) -> NSImage {
+        let step = Int((min(1, max(0, progress)) * 48).rounded())
+        let id = "theme-\(look.key)-\(step)"
+        if let img = cache[id] { return img }
+        let r = ImageRenderer(content: ThemeRing(look: look, progress: Double(step) / 48, size: 15, face: .small, behind: .black)
+            .frame(width: 17, height: 17).environment(\.colorScheme, .dark))
+        r.scale = NSScreen.main?.backingScaleFactor ?? 2
+        let img = r.nsImage ?? image(.locked, progress: progress, color: NSColor(look.accent), key: look.key)
+        img.accessibilityDescription = "lockin"
+        cache[id] = img
+        return img
     }
 
     static func image(_ mode: Mode, progress: Double, color: NSColor, key: String = "") -> NSImage {

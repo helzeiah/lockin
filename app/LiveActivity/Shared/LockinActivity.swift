@@ -37,6 +37,9 @@ struct LockinAttributes: ActivityAttributes {
         var nextTask: String? = nil
         /// Right after a session: it earned a break (its card offers one), so the island does too.
         var canBreak: Bool? = nil
+        /// The equipped theme and Classic's color ("tide.green", "classic.ocean"), so the island draws the theme's
+        /// ring, numbers and bar. nil in activities from before themes (they use `accent`).
+        var theme: String? = nil
     }
     var task: String
     var kind: String      // "focus" | "break"

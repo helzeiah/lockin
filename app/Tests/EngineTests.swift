@@ -140,8 +140,11 @@ struct EngineTests {
         e.addTodo(task: "Reply to emails", minutes: 20, start: "")
         e.applyTyped("done leetcode", day: .today)
         check(e.todos.first { $0.task == "LeetCode mediums" }?.isDone == true, "done leetcode marks it done")
-        e.applyTyped("essay at 23:30", day: .today)
-        check(e.todos.first { $0.task == "Write the essay intro" }?.start == "23:30", "essay at a time moves it, no new task")
+        // Half an hour from now, not a fixed 23:30: after 23:30 (and on CI, which runs on UTC) that's already past.
+        let later = min(PlanClock.roundUp(PlanClock.minutes(of: Date())) + 30, PlanClock.last - 31)
+        let laterHM = String(format: "%02d:%02d", later / 60 % 24, later % 60)
+        e.applyTyped("essay at \(laterHM)", day: .today)
+        check(e.todos.first { $0.task == "Write the essay intro" }?.start == laterHM, "essay at a time moves it, no new task")
         check(e.todos.count == 3, "no duplicate added for a move: \(e.todos.map(\.task))")
         e.applyTyped("push emails to tomorrow", day: .today)
         check(e.tomorrow.contains { $0.task == "Reply to emails" } && !e.todos.contains { $0.task == "Reply to emails" }, "moves to tomorrow")
@@ -193,12 +196,21 @@ struct EngineTests {
         var big = Rewards(); big.xp = 800
         check(big.level == 5 && big.title == "Locked In", "level 5 at 800 XP")
 
-        // Skins: only what your level unlocked can be equipped.
+        // Themes: only what your level unlocked can be equipped.
         Skin.noteLevel(1)
         UserDefaults.standard.set("vault", forKey: "skin")
-        check(Skin.current.id == "green", "a locked skin falls back to the default")
+        check(Skin.current.id == "classic", "a locked theme falls back to Classic")
         Skin.noteLevel(14)
-        check(Skin.current.id == "vault", "an unlocked skin applies once equipped")
+        check(Skin.current.id == "vault", "an unlocked theme applies once equipped")
+        // Saves from before themes: plain colors become Classic's colors (free), retired pattern skins become Classic.
+        Skin.noteLevel(1)
+        UserDefaults.standard.set("ocean", forKey: "skin")
+        check(Skin.current.id == "classic" && Skin.current.tint == "ocean", "an old color skin is Classic in that color")
+        UserDefaults.standard.set("prism", forKey: "skin")
+        Skin.noteLevel(20)
+        check(Skin.current.id == "classic" && Skin.current.tint == "green", "a retired skin falls back to Classic")
+        check(ThemeLook.all.count == 14 && Set(ThemeLook.all.map(\.id)).count == 14, "14 themes, unique ids")
+        check(ThemeLook.all.map(\.level) == ThemeLook.all.map(\.level).sorted(), "themes are listed in unlock order")
         UserDefaults.standard.removeObject(forKey: "skin"); UserDefaults.standard.removeObject(forKey: "rewardLevel")
 
         // After a session its card shows what it earned (107 XP so far, today already counts); crossing 240 makes it
