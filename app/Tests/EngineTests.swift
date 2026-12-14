@@ -140,8 +140,11 @@ struct EngineTests {
         e.addTodo(task: "Reply to emails", minutes: 20, start: "")
         e.applyTyped("done leetcode", day: .today)
         check(e.todos.first { $0.task == "LeetCode mediums" }?.isDone == true, "done leetcode marks it done")
-        e.applyTyped("essay at 23:30", day: .today)
-        check(e.todos.first { $0.task == "Write the essay intro" }?.start == "23:30", "essay at a time moves it, no new task")
+        // Half an hour from now, not a fixed 23:30: after 23:30 (and on CI, which runs on UTC) that's already past.
+        let later = min(PlanClock.roundUp(PlanClock.minutes(of: Date())) + 30, PlanClock.last - 31)
+        let laterHM = String(format: "%02d:%02d", later / 60 % 24, later % 60)
+        e.applyTyped("essay at \(laterHM)", day: .today)
+        check(e.todos.first { $0.task == "Write the essay intro" }?.start == laterHM, "essay at a time moves it, no new task")
         check(e.todos.count == 3, "no duplicate added for a move: \(e.todos.map(\.task))")
         e.applyTyped("push emails to tomorrow", day: .today)
         check(e.tomorrow.contains { $0.task == "Reply to emails" } && !e.todos.contains { $0.task == "Reply to emails" }, "moves to tomorrow")

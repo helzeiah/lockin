@@ -54,8 +54,31 @@ SDKV="$(xcrun --show-sdk-version 2>/dev/null || echo 0)"
 if [[ $RELEASE == 0 && "${LIVE_ACTIVITY:-1}" != 0 && "$(uname -m)" == arm64 ]] \
    && [[ "$(printf '%s\n27.3\n' "$SDKV" | sort -V | head -1)" == 27.3 ]]; then LIVE=1; fi
 LIVE_ARGS=()
-[[ $LIVE == 1 ]] && LIVE_ARGS=(-module-name lockin -D LOCKIN_LIVE_ACTIVITY app/LiveActivity/Shared/*.swift
-                               -Xlinker -weak_framework -Xlinker ActivityKit)
+# The island's buttons are App Intents. macOS finds them through Metadata.appintents in each bundle; without it the
+# buttons draw but taps do nothing. Xcode makes it with appintentsmetadataprocessor from the compiler's const values
+# and the linker's dependency info, so we ask swiftc for both and run the same tool (intents_metadata below).
+META="$(mktemp -d)"; trap 'rm -rf "$META"' EXIT
+CONST_ARGS() {  # name: const values + linker dependency info for the metadata step
+  echo -wmo -emit-const-values-path "$META/$1.swiftconstvalues" -Xfrontend -const-gather-protocols-file -Xfrontend "$META/protocols.json" \
+       -Xlinker -dependency_info -Xlinker "$META/$1.dep"
+}
+if [[ $LIVE == 1 ]]; then
+  echo '["AppIntent","EntityQuery","AppEntity","TransientEntity","AppEnum","AppShortcutProviding","AppShortcutsProvider","AnyResolverProviding","AppIntentsPackage","DynamicOptionsProvider","_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery","Resolver"]' > "$META/protocols.json"
+  LIVE_ARGS=(-module-name lockin -D LOCKIN_LIVE_ACTIVITY app/LiveActivity/Shared/*.swift
+             -Xlinker -weak_framework -Xlinker ActivityKit $(CONST_ARGS app))
+fi
+intents_metadata() {  # name, binary, Resources dir, bundle id, sources...
+  local name="$1" bin="$2" res="$3" id="$4"; shift 4
+  local tool; tool="$(xcrun --find appintentsmetadataprocessor)"
+  printf '%s\n' "$@" > "$META/$name.sources"; echo "$META/$name.swiftconstvalues" > "$META/$name.consts"; : > "$META/none"
+  "$tool" --output "$res" --toolchain-dir "$(dirname "$(dirname "$(dirname "$tool")")")" --module-name lockin \
+    --sdk-root "$(xcrun --show-sdk-path)" --xcode-version "$(xcodebuild -version | awk '/Build version/{print $3}')" \
+    --platform-family macOS --deployment-target 27.3 --target-triple arm64-apple-macos27.3 --bundle-identifier "$id" \
+    --source-file-list "$META/$name.sources" --swift-const-vals-list "$META/$name.consts" --binary-file "$bin" \
+    --metadata-file-list "$META/none" --static-metadata-file-list "$META/none" --dependency-file "$META/$name.dep" \
+    --stringsdata-file "$META/$name.stringsdata" --deployment-aware-processing --no-app-shortcuts-localization --force >/dev/null 2>&1
+  [[ -f "$res/Metadata.appintents/extract.actionsdata" ]] || { echo "App Intents metadata missing for $name: the island's buttons won't work" >&2; exit 1; }
+}
 compile "$APP/Contents/MacOS/lockin" -parse-as-library app/Sources/*.swift ${WEAK[@]+"${WEAK[@]}"} ${LIVE_ARGS[@]+"${LIVE_ARGS[@]}"}
 compile "$APP/Contents/Resources/calevents" app/Helper/calevents.swift
 cp app/Helper/coach.py app/Helper/ai.py config.example.json "$APP/Contents/Resources/"
@@ -96,8 +119,12 @@ if [[ $LIVE == 1 ]]; then
   APPEX="$APP/Contents/PlugIns/lockinActivity.appex"
   mkdir -p "$APPEX/Contents/MacOS"
   swiftc -O -swift-version 5 -module-name lockin -target arm64-apple-macos27.3 -parse-as-library -application-extension \
-    app/LiveActivity/Shared/*.swift app/LiveActivity/Widget/*.swift -Xlinker -e -Xlinker _NSExtensionMain \
+    app/LiveActivity/Shared/*.swift app/LiveActivity/Widget/*.swift -Xlinker -e -Xlinker _NSExtensionMain $(CONST_ARGS widget) \
     -o "$APPEX/Contents/MacOS/lockinActivity"
+  intents_metadata widget "$APPEX/Contents/MacOS/lockinActivity" "$APPEX/Contents/Resources" "$BUNDLE_ID.activity" \
+    "$ROOT"/app/LiveActivity/Shared/*.swift "$ROOT"/app/LiveActivity/Widget/*.swift
+  intents_metadata app "$APP/Contents/MacOS/lockin" "$APP/Contents/Resources" "$BUNDLE_ID" \
+    "$ROOT"/app/Sources/*.swift "$ROOT"/app/LiveActivity/Shared/*.swift
   cat > "$APPEX/Contents/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
