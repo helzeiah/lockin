@@ -345,7 +345,7 @@ struct StatsPage: View {
             StatsView()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(AppBackground())
+        .themedWindow()
     }
 }
 
@@ -382,7 +382,7 @@ struct StatsView: View {
                     }
                     section("This week, on the record") { record }
                     section("Badges · \(rewards.earnedCount) of \(rewards.badges.count)") { BadgeGrid(badges: rewards.badges) }
-                    section("Skins") { SkinPicker(level: rewards.level) }
+                    section("Themes") { SkinPicker(level: rewards.level) }
                     if !stats.byBlock.isEmpty { section("Where the time went") { blockSplit } }
                 }
                 .padding(.horizontal, 28).padding(.bottom, 24)

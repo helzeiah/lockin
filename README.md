@@ -42,7 +42,8 @@
   Ignoring it counts as missed. Quitting lockin mid-session asks first and counts as broken. Streaks, a year of
   history, and an honest record: sessions kept, ended early and missed, mornings skipped, passes taken.
 - **Rank up by doing real work.** XP, seven ranks from Rookie to Legend, 16 badges, a streak fire that changes color the
-  longer you keep it, and skins you unlock and equip. XP comes from active minutes (even if you stop early), with a
+  longer you keep it, and 14 themes you unlock and equip (Tide, Chalk, Metro, Lockdown, Vault, Eclipse…), each with its own
+  ring, numbers and windows. XP comes from active minutes (even if you stop early), with a
   bonus for finishing, so starting one and walking away, idling or a mouse jiggler earns nothing.
 
 <p align="center"><img src="docs/island.png" width="820" alt="A planned session coming up: a card drops out of the notch with Start, In 10 min and Not today"></p>
@@ -53,7 +54,7 @@
   <img src="docs/cover.png" width="410" alt="The cover over a distracting site during a session">
 </p>
 <p align="center"><img src="docs/morning.png" width="820" alt="The morning screen: today's plan, habits, your streak, and a button to lock in"></p>
-<p align="center"><img src="docs/stats.png" width="560" alt="Stats: your rank, streak, history, the week on the record, badges and skins"></p>
+<p align="center"><img src="docs/stats.png" width="560" alt="Stats: your rank, streak, history, the week on the record, badges and themes"></p>
 
 ## Install
 

@@ -81,6 +81,10 @@ final class LiveActivityBridge {
         Timer.publish(every: 10, on: .main, in: .common).autoconnect()
             .sink { [weak self, weak e] _ in if let self, let e, e.block != nil || self.activity != nil { self.sync(e) } }
             .store(in: &subs)
+        // A new theme: the island wears it right away.
+        e.$skinId.dropFirst().removeDuplicates().receive(on: RunLoop.main)
+            .sink { [weak self, weak e] _ in if let e { self?.sync(e) } }
+            .store(in: &subs)
         // Plug in or unplug a display, or close the lid: the activity only runs while a Dynamic Island screen is there.
         NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
             .sink { [weak self, weak e] _ in if let e { self?.sync(e) } }
@@ -111,7 +115,7 @@ final class LiveActivityBridge {
                      remainingWhenPaused: b.pausedAt.map { max(0, b.ends - $0).rounded() } ?? 0, isBreak: b.kind == "break",
                      drifting: e.drifting, progress: (e.progress * 100).rounded() / 100, locked: e.locked,
                      accent: accent, title: b.kind == "break" ? "Break" : (b.task ?? b.name), phase: b.kind,
-                     startDate: Date(timeIntervalSince1970: b.started))
+                     startDate: Date(timeIntervalSince1970: b.started), theme: Skin.current.key)
     }
 
     /// When the next planned session starts, if it's soon.
@@ -136,7 +140,7 @@ final class LiveActivityBridge {
                      progress: 1, locked: e.locked, accent: accent,
                      title: showNext ? (next?.0.task ?? e.nextTodo?.task ?? "Break's over") : (b.task ?? b.name),
                      phase: showNext ? "next" : "done", startDate: Date(timeIntervalSince1970: b.started),
-                     nextAt: next?.1, nextTask: e.nextTodo?.task, canBreak: !showNext && e.breakEarned)
+                     nextAt: next?.1, nextTask: e.nextTodo?.task, canBreak: !showNext && e.breakEarned, theme: Skin.current.key)
     }
 
     /// High while locked in so lockin keeps the island next to music and timers; lower on a break, while paused,

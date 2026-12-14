@@ -1,23 +1,20 @@
 import SwiftUI
 
-// The look: dark-first, one accent (the app icon's green), rounded numerals, quiet secondary text.
+// The look: dark-first, one accent (the app icon's green, or your theme's), the theme's numerals, quiet secondary text.
 enum Theme {
-    static var accent: Color { Skin.current.color }                  // the icon's green unless you've unlocked a skin
-    /// The skin as a fill: its gradient for pattern skins, else the plain color.
-    static var accentFill: AnyShapeStyle {
-        let s = Skin.current
-        return s.colors.count > 1 ? AnyShapeStyle(LinearGradient(colors: s.colors, startPoint: .leading, endPoint: .trailing)) : AnyShapeStyle(s.color)
-    }
-    static var accentRing: AnyShapeStyle {
-        let s = Skin.current
-        return s.colors.count > 1 ? AnyShapeStyle(AngularGradient(colors: s.colors + [s.colors[0]], center: .center)) : AnyShapeStyle(s.color)
-    }
+    static var accent: Color { Skin.current.color }                  // the icon's green unless you've picked a theme
+    /// The theme as a fill: its gradient where it has one, else the plain color.
+    static var accentFill: AnyShapeStyle { Skin.current.fill }
     static let flame = Color(red: 1.0, green: 0.62, blue: 0.04)
     static let danger = Color(red: 1.0, green: 0.33, blue: 0.30)
     static let info = Color(red: 0.36, green: 0.66, blue: 1.0)
     static let card = Color.primary.opacity(0.05)
     static let hairline = Color.primary.opacity(0.08)
-    static func number(_ size: CGFloat, _ weight: Font.Weight = .semibold) -> Font { .system(size: size, weight: weight, design: .rounded) }
+    /// Numbers in the theme's face (rounded semibold in Classic). A weight asks for a lighter or heavier cut.
+    static func number(_ size: CGFloat, _ weight: Font.Weight? = nil) -> Font {
+        let s = Skin.current
+        return s.number(size * s.timeScale, weight)
+    }
 }
 
 func tintColor(_ name: String) -> Color {
@@ -38,17 +35,25 @@ struct Ring: View {
     var track: Color = Color.white.opacity(0.18)
     /// Off when the caller animates `progress` itself (HoldButton's slow fill): this ring's own 0.4s ease would win.
     var animated = true
+    /// In a theme, which of its rings: small ones are plain, `.text` leaves room for a number inside, `.big` has the
+    /// theme's art in the middle. By default small under 30 points, else `.text`.
+    var face: ThemeRing.Face? = nil
     var body: some View {
-        ZStack {
-            Circle().stroke(track, lineWidth: width)
-            let arc = Circle().trim(from: 0, to: max(0.001, min(1, progress)))
-                .stroke(color == Theme.accent ? Theme.accentRing : AnyShapeStyle(color), style: StrokeStyle(lineWidth: width, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            // Animates in whole-percent steps: a per-second sliver isn't visible, and animating every one kept
-            // the notch redrawing at 60 frames a second for the whole session.
-            if animated { arc.animation(.easeOut(duration: 0.4), value: Int(progress * 100)) } else { arc }
+        let look = Skin.current
+        if look.fancy && color == look.accent {   // the theme's own ring (breaks and drifting keep their colors)
+            ThemeRing(look: look, progress: progress, size: size, face: face ?? (size < 30 ? .small : .text))
+        } else {
+            ZStack {
+                Circle().stroke(track, lineWidth: width)
+                let arc = Circle().trim(from: 0, to: max(0.001, min(1, progress)))
+                    .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                // Animates in whole-percent steps: a per-second sliver isn't visible, and animating every one kept
+                // the notch redrawing at 60 frames a second for the whole session.
+                if animated { arc.animation(.easeOut(duration: 0.4), value: Int(progress * 100)) } else { arc }
+            }
+            .frame(width: size, height: size)
         }
-        .frame(width: size, height: size)
     }
 }
 
@@ -63,7 +68,7 @@ struct GoalRing: View {
                  track: Color.primary.opacity(0.1))
             VStack(spacing: -1) {
                 Text("\(minutes)").font(Theme.number(size * 0.3)).monospacedDigit()
-                Text("/\(goal)").font(Theme.number(size * 0.17, .medium)).foregroundStyle(.secondary).monospacedDigit()
+                Text("/\(goal)").font(Theme.number(size * 0.17, .regular)).foregroundStyle(.secondary).monospacedDigit()
             }
         }
         .help(minutes >= goal ? "Today counts" : "\(goal - minutes) more focused minutes and today counts")
@@ -86,7 +91,7 @@ struct StreakBadge: View {
     }
 }
 
-/// Primary action: accent fill, dark text (white on this green would be hard to read).
+/// Primary action: accent fill, with the theme's text color on it (dark on the green: white would be hard to read).
 struct PrimaryButtonStyle: ButtonStyle {
     var large = false
     @Environment(\.isEnabled) private var enabled
@@ -94,7 +99,7 @@ struct PrimaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: large ? 14.5 : 12.5, weight: .semibold))
             .padding(.horizontal, large ? 22 : 13).padding(.vertical, large ? 10 : 6)
-            .foregroundStyle(Color.black.opacity(enabled ? 0.88 : 0.5))
+            .foregroundStyle(Skin.current.onAccent.opacity(enabled ? 1 : 0.55))
             .background(Capsule().fill(Theme.accentFill).opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.35))
             .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
@@ -119,8 +124,8 @@ struct PillButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 12.5, weight: .semibold))
             .padding(.horizontal, 13).padding(.vertical, 6.5)
-            .foregroundStyle(primary ? Color.black : Color.white)
-            .background(Capsule().fill(primary ? Theme.accent : Color.white.opacity(configuration.isPressed ? 0.24 : 0.13)))
+            .foregroundStyle(primary ? Skin.current.onAccent : Color.white)
+            .background(Capsule().fill(primary ? Theme.accentFill : AnyShapeStyle(Color.white.opacity(configuration.isPressed ? 0.24 : 0.13))))
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .animation(.easeOut(duration: 0.08), value: configuration.isPressed)
     }

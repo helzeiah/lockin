@@ -253,10 +253,10 @@ struct IslandView: View {
     private var timeText: some View {
         HStack(spacing: 3) {
             if e.isPaused { Image(systemName: "pause.fill").font(.system(size: 9, weight: .bold)) }
-            Text(fmtTime(e.remaining)).font(.system(size: 13, weight: .semibold, design: .rounded)).monospacedDigit()
+            Text(fmtTime(e.remaining)).font(Skin.current.time(13)).monospacedDigit()
                 .contentTransition(.numericText(countsDown: true))
         }
-        .foregroundStyle(e.drifting ? tintColor("red") : e.isPaused ? .white.opacity(0.55) : .white)
+        .foregroundStyle(e.drifting ? tintColor("red") : e.isPaused ? .white.opacity(0.55) : Skin.current.id == "phosphor" ? Theme.accent : .white)
     }
 
     private var ring: some View {
@@ -291,13 +291,17 @@ struct IslandView: View {
                 if !e.isBreak, let step = SessionStep.shared.current(b) {   // the step it opened on, its first 10 minutes
                     Text("Step 1 · 5 min: \(step)").font(.system(size: 11.5)).foregroundStyle(.white.opacity(0.7)).lineLimit(2)
                 }
-                GeometryReader { gr in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.12))
-                        Capsule().fill(ringColor).frame(width: max(4, gr.size.width * e.progress))
+                if Skin.current.fancy && !e.isBreak && !e.drifting {
+                    ThemeBar(look: Skin.current, progress: e.progress)
+                } else {
+                    GeometryReader { gr in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(.white.opacity(0.12))
+                            Capsule().fill(ringColor).frame(width: max(4, gr.size.width * e.progress))
+                        }
                     }
+                    .frame(height: 3)
                 }
-                .frame(height: 3)
             }
             .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 12)
             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -379,6 +383,8 @@ struct IslandView: View {
             HStack(alignment: .center, spacing: 12) {
                 if c.icon.hasPrefix("emblem:"), let lvl = Int(c.icon.dropFirst(7)) {   // level-up cards show the new rank
                     LevelUpEmblem(level: shownLevel(c) ?? lvl).frame(width: 46, height: 42)
+                } else if c.icon == "checkmark.circle.fill" && c.tint == "green" {   // a finished session: the theme's own finish
+                    ThemeFinish(look: Skin.current, size: 34)
                 } else {
                     Image(systemName: c.icon).font(.system(size: 15, weight: .semibold)).foregroundStyle(tintColor(c.tint))
                         .frame(width: 34, height: 34)
@@ -405,7 +411,7 @@ struct IslandView: View {
                 if e.block != nil && ["lock.fill", "eye.fill", "moon.zzz.fill"].contains(c.icon) {
                     ZStack {
                         Ring(progress: e.progress, color: ringColor, size: 30, width: 3)
-                        Text("\(Int(e.progress * 100))").font(.system(size: 9, weight: .semibold, design: .rounded)).monospacedDigit()
+                        Text("\(Int(e.progress * 100))").font(Theme.number(9)).monospacedDigit()
                             .foregroundStyle(.white.opacity(0.7))
                     }
                 }

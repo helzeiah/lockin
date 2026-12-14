@@ -119,10 +119,10 @@ if [[ $LIVE == 1 ]]; then
   APPEX="$APP/Contents/PlugIns/lockinActivity.appex"
   mkdir -p "$APPEX/Contents/MacOS"
   swiftc -O -swift-version 5 -module-name lockin -target arm64-apple-macos27.3 -parse-as-library -application-extension \
-    app/LiveActivity/Shared/*.swift app/LiveActivity/Widget/*.swift -Xlinker -e -Xlinker _NSExtensionMain $(CONST_ARGS widget) \
+    app/LiveActivity/Shared/*.swift app/LiveActivity/Widget/*.swift app/Sources/ThemeArt.swift -Xlinker -e -Xlinker _NSExtensionMain $(CONST_ARGS widget) \
     -o "$APPEX/Contents/MacOS/lockinActivity"
   intents_metadata widget "$APPEX/Contents/MacOS/lockinActivity" "$APPEX/Contents/Resources" "$BUNDLE_ID.activity" \
-    "$ROOT"/app/LiveActivity/Shared/*.swift "$ROOT"/app/LiveActivity/Widget/*.swift
+    "$ROOT"/app/LiveActivity/Shared/*.swift "$ROOT"/app/LiveActivity/Widget/*.swift "$ROOT"/app/Sources/ThemeArt.swift
   intents_metadata app "$APP/Contents/MacOS/lockin" "$APP/Contents/Resources" "$BUNDLE_ID" \
     "$ROOT"/app/Sources/*.swift "$ROOT"/app/LiveActivity/Shared/*.swift
   cat > "$APPEX/Contents/Info.plist" <<PL

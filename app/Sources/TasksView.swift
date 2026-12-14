@@ -31,7 +31,7 @@ struct TasksView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AppBackground())
+        .themedWindow()
     }
 
     private var header: some View {

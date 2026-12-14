@@ -106,7 +106,9 @@ struct BlockerCard: View {
         switch kind {
         case .strict: return "Not part of this session"
         case .earn: return "Earn it first"
-        default: return "\(thing) can wait"
+        default:   // the theme's line: "Locked down", "This train doesn’t stop at YouTube", "Sealed until 3:40 PM"
+            let end = e.block.map { Date(timeIntervalSince1970: $0.ends).formatted(date: .omitted, time: .shortened) } ?? "the end"
+            return Skin.current.coverHead.replacingOccurrences(of: "{thing}", with: thing).replacingOccurrences(of: "{end}", with: end)
         }
     }
     private var detail: String {
@@ -139,7 +141,8 @@ struct BlockerCard: View {
     var body: some View {
             VStack(spacing: 0) {
                 ring.padding(.bottom, 18)
-                Text(title).font(.system(size: 21, weight: .semibold))
+                Text(Skin.current.upperHeads ? title.uppercased() : title).font(Skin.current.head(21, .semibold))
+                    .multilineTextAlignment(.center)
                 Text(detail)
                     .font(.system(size: 13.5)).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     .padding(.top, 6).padding(.bottom, 22)
@@ -176,12 +179,15 @@ struct BlockerCard: View {
             .padding(30)
             .frame(width: 390)
             .background(ZStack {
-                RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.regularMaterial)
-                SkinWash(strength: 1.3).clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
-            })
+                if Skin.current.fancy { ThemeSurface() } else {
+                    RoundedRectangle(cornerRadius: 24, style: .continuous).fill(.regularMaterial)
+                    SkinWash(strength: 1.3)
+                }
+            }.clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous)))
             .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(.white.opacity(0.08)))
             .shadow(color: .black.opacity(0.25), radius: 30, y: 12)
             .tint(Theme.accent)
+            .foregroundStyle(Skin.current.ink ?? .primary)
     }
 
     @ViewBuilder private var ring: some View {

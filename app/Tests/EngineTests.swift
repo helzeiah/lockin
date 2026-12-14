@@ -196,12 +196,21 @@ struct EngineTests {
         var big = Rewards(); big.xp = 800
         check(big.level == 5 && big.title == "Locked In", "level 5 at 800 XP")
 
-        // Skins: only what your level unlocked can be equipped.
+        // Themes: only what your level unlocked can be equipped.
         Skin.noteLevel(1)
         UserDefaults.standard.set("vault", forKey: "skin")
-        check(Skin.current.id == "green", "a locked skin falls back to the default")
+        check(Skin.current.id == "classic", "a locked theme falls back to Classic")
         Skin.noteLevel(14)
-        check(Skin.current.id == "vault", "an unlocked skin applies once equipped")
+        check(Skin.current.id == "vault", "an unlocked theme applies once equipped")
+        // Saves from before themes: plain colors become Classic's colors (free), retired pattern skins become Classic.
+        Skin.noteLevel(1)
+        UserDefaults.standard.set("ocean", forKey: "skin")
+        check(Skin.current.id == "classic" && Skin.current.tint == "ocean", "an old color skin is Classic in that color")
+        UserDefaults.standard.set("prism", forKey: "skin")
+        Skin.noteLevel(20)
+        check(Skin.current.id == "classic" && Skin.current.tint == "green", "a retired skin falls back to Classic")
+        check(ThemeLook.all.count == 14 && Set(ThemeLook.all.map(\.id)).count == 14, "14 themes, unique ids")
+        check(ThemeLook.all.map(\.level) == ThemeLook.all.map(\.level).sorted(), "themes are listed in unlock order")
         UserDefaults.standard.removeObject(forKey: "skin"); UserDefaults.standard.removeObject(forKey: "rewardLevel")
 
         // After a session its card shows what it earned (107 XP so far, today already counts); crossing 240 makes it
