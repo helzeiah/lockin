@@ -16,6 +16,7 @@
 </p>
 
 <p align="center"><img src="docs/notch.png" width="820" alt="lockin in the notch and the menu bar: the session timer wraps around the notch like a Dynamic Island, and the menu shows the session"></p>
+<p align="center"><img src="docs/dynamic-island.png" width="820" alt="lockin on a MacBook with a Dynamic Island: the session's ring and time sit on either side of the camera, and tapping it opens the Live Activity with the task, a progress bar, +5 min and Stop"></p>
 
 ## What it does
 
